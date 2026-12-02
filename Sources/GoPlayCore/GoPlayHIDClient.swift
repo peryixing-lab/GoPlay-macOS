@@ -417,24 +417,30 @@ public extension GoPlayTransportClient {
     }
 
     func writeMacros(_ macros: [GoPlayMacro]) throws {
-        let blob = try GoPlayMacroBinary.encode(macros)
-        try withConfigTransaction {
-            try sendChunkedWrite(cmd: .writeMacros, baseAddr: 0x0000, bytes: blob)
-        }
+        try writeMacrosAndKeyTables(macros: macros, keyTablesBySlot: [:])
     }
 
     func writeMacrosAndKeyTable(macros: [GoPlayMacro], keyBytes: [UInt8], profileIndex: UInt8) throws {
-        guard Int(profileIndex) < GoPlayConstants.profileCount else {
-            throw GoPlayError.invalidProfileData("Profile index \(profileIndex) out of range (0..4)")
-        }
-        guard keyBytes.count >= 15 && keyBytes.count % 3 == 0 else {
-            throw GoPlayError.invalidProfileData("按键表字节长度无效: \(keyBytes.count)")
+        try writeMacrosAndKeyTables(macros: macros, keyTablesBySlot: [profileIndex: keyBytes])
+    }
+
+    func writeMacrosAndKeyTables(macros: [GoPlayMacro], keyTablesBySlot: [UInt8: [UInt8]]) throws {
+        let sortedEntries = keyTablesBySlot.sorted { $0.key < $1.key }
+        for (slot, keyBytes) in sortedEntries {
+            guard Int(slot) < GoPlayConstants.profileCount else {
+                throw GoPlayError.invalidProfileData("Profile index \(slot) out of range (0..4)")
+            }
+            guard keyBytes.count >= 15 && keyBytes.count % 3 == 0 else {
+                throw GoPlayError.invalidProfileData("按键表字节长度无效: \(keyBytes.count)")
+            }
         }
         let blob = try GoPlayMacroBinary.encode(macros)
-        let baseAddr = UInt16(profileIndex) << 8
         try withConfigTransaction {
             try sendChunkedWrite(cmd: .writeMacros, baseAddr: 0x0000, bytes: blob)
-            try sendChunkedWrite(cmd: .writeKeys, baseAddr: baseAddr, bytes: keyBytes)
+            for (slot, keyBytes) in sortedEntries {
+                let baseAddr = UInt16(slot) << 8
+                try sendChunkedWrite(cmd: .writeKeys, baseAddr: baseAddr, bytes: keyBytes)
+            }
         }
     }
 

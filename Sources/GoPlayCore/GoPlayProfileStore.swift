@@ -149,6 +149,52 @@ public struct GoPlayProfileCollection: Codable, Equatable, Sendable {
         profiles[idx].keyTableBytes = bytes
     }
 
+    public mutating func remapSavedKeyTablesAfterMacroDeletion(
+        deletedIndex: Int,
+        defaultKeyTableRawBytes: [UInt8] = [],
+        excludingProfileID: UUID? = nil
+    ) -> [GoPlaySavedProfile] {
+        updateSavedKeyTables(
+            defaultKeyTableRawBytes: defaultKeyTableRawBytes,
+            excludingProfileID: excludingProfileID
+        ) { table in
+            table.remappingAfterMacroDeletion(deletedIndex: deletedIndex)
+        }
+    }
+
+    public mutating func updateSavedKeyTablesMacroPlayMode(
+        macroIndex: Int,
+        playMode: GoPlayMacroPlayMode,
+        defaultKeyTableRawBytes: [UInt8] = [],
+        excludingProfileID: UUID? = nil
+    ) -> [GoPlaySavedProfile] {
+        updateSavedKeyTables(
+            defaultKeyTableRawBytes: defaultKeyTableRawBytes,
+            excludingProfileID: excludingProfileID
+        ) { table in
+            table.updatingMacroPlayMode(macroIndex: macroIndex, playMode: playMode)
+        }
+    }
+
+    private mutating func updateSavedKeyTables(
+        defaultKeyTableRawBytes: [UInt8],
+        excludingProfileID: UUID?,
+        _ transform: (GoPlayKeyTable) -> (table: GoPlayKeyTable, changed: Bool)
+    ) -> [GoPlaySavedProfile] {
+        var modified: [GoPlaySavedProfile] = []
+        for idx in profiles.indices {
+            if profiles[idx].id == excludingProfileID { continue }
+            guard let bytes = profiles[idx].keyTableBytes else { continue }
+            let table = GoPlayKeyTable(rawBytes: bytes, defaultRawBytes: defaultKeyTableRawBytes)
+            let (updated, changed) = transform(table)
+            if changed {
+                profiles[idx].keyTableBytes = updated.rawBytes
+                modified.append(profiles[idx])
+            }
+        }
+        return modified
+    }
+
     public mutating func resolveSelectedProfile(hardwareActiveSlot: UInt8) -> GoPlaySavedProfile {
         if profiles.isEmpty {
             let defaults = Self.defaultCollection()

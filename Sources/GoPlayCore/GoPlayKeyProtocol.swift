@@ -745,6 +745,57 @@ public struct GoPlayKeyTable: Equatable, Sendable {
         }
         return copy
     }
+
+    /// Remaps all 3-byte hardware slots after deleting the macro at `deletedIndex`.
+    /// Any slot bound to `deletedIndex` is restored to its factory default (or `.disabled` if unmapped),
+    /// and any slot bound to a higher macro index is decremented by 1 while keeping its trigger mode.
+    public func remappingAfterMacroDeletion(deletedIndex: Int) -> (table: GoPlayKeyTable, changed: Bool) {
+        guard deletedIndex >= 0 else { return (self, false) }
+        var copy = self
+        var changed = false
+        let slotCount = copy.rawBytes.count / 3
+        for slotIdx in 0..<slotCount {
+            let off = slotIdx * 3
+            let b0 = copy.rawBytes[off]
+            let b1 = copy.rawBytes[off + 1]
+            guard b0 == 0x70 else { continue }
+            let macroIdx = Int(b1)
+            if macroIdx == deletedIndex {
+                let replacement: [UInt8]
+                if off + 3 <= copy.defaultRawBytes.count {
+                    replacement = Array(copy.defaultRawBytes[off..<(off + 3)])
+                } else if let button = GoPlayLogicalButton.allCases.first(where: { copy.hardwareSlot(for: $0) == slotIdx }) {
+                    replacement = copy.defaultCode(for: button).bytes
+                } else {
+                    replacement = GoPlayKeyCode.disabled.bytes
+                }
+                copy.rawBytes.replaceSubrange(off..<(off + 3), with: replacement)
+                changed = true
+            } else if macroIdx > deletedIndex {
+                copy.rawBytes[off + 1] = b1 - 1
+                changed = true
+            }
+        }
+        return (copy, changed)
+    }
+
+    /// Updates the trigger mode byte (`b2`) on any slot bound to `macroIndex`.
+    public func updatingMacroPlayMode(macroIndex: Int, playMode: GoPlayMacroPlayMode) -> (table: GoPlayKeyTable, changed: Bool) {
+        guard macroIndex >= 0 else { return (self, false) }
+        var copy = self
+        var changed = false
+        let slotCount = copy.rawBytes.count / 3
+        for slotIdx in 0..<slotCount {
+            let off = slotIdx * 3
+            if copy.rawBytes[off] == 0x70
+                && Int(copy.rawBytes[off + 1]) == macroIndex
+                && copy.rawBytes[off + 2] != playMode.rawValue {
+                copy.rawBytes[off + 2] = playMode.rawValue
+                changed = true
+            }
+        }
+        return (copy, changed)
+    }
 }
 
 // MARK: - Hardware Macro Model, Binary Encoder (cmd 0x15) & Local Store

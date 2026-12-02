@@ -36,5 +36,9 @@ let package = Package(
                 .linkedFramework("IOKit"),
             ]
         ),
+        .testTarget(
+            name: "GoPlayCoreTests",
+            dependencies: ["GoPlayCore"]
+        ),
     ]
 )

@@ -130,12 +130,30 @@ EOF
     echo "Created persistent local signing identity: $SIGN_CERT_CN ($SIGN_IDENTITY)"
 }
 
+GOPLAY_ARCHS="${GOPLAY_ARCHS:-universal}"
+BUILD_ARCH_ARGS=()
+case "$GOPLAY_ARCHS" in
+    universal)
+        BUILD_ARCH_ARGS=(--arch arm64 --arch x86_64)
+        ;;
+    native)
+        BUILD_ARCH_ARGS=()
+        ;;
+    arm64|x86_64)
+        BUILD_ARCH_ARGS=(--arch "$GOPLAY_ARCHS")
+        ;;
+    *)
+        echo "ERROR: Unsupported GOPLAY_ARCHS='$GOPLAY_ARCHS' (expected: universal | native | arm64 | x86_64)" >&2
+        exit 1
+        ;;
+esac
+
 cd "$ROOT_DIR"
 
-echo "[1/4] Building release targets with SwiftPM..."
-swift build -c release
+echo "[1/4] Building release targets with SwiftPM (GOPLAY_ARCHS=$GOPLAY_ARCHS)..."
+swift build -c release ${BUILD_ARCH_ARGS[@]+"${BUILD_ARCH_ARGS[@]}"}
 
-BIN_DIR="$(swift build -c release --show-bin-path)"
+BIN_DIR="$(swift build -c release ${BUILD_ARCH_ARGS[@]+"${BUILD_ARCH_ARGS[@]}"} --show-bin-path)"
 
 echo "[2/4] Assembling HUAWEI GoPlay.app..."
 rm -rf "$APP_BUNDLE"
@@ -172,9 +190,9 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.0</string>
+    <string>0.2.1</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
@@ -203,5 +221,18 @@ touch "$APP_BUNDLE"
 echo "Done!"
 echo "  App: $APP_BUNDLE"
 echo "  CLI: $DIST_DIR/goplay-cli"
+APP_ARCH_INFO="$(lipo -info "$MACOS_DIR/GoPlayApp")"
+CLI_ARCH_INFO="$(lipo -info "$DIST_DIR/goplay-cli")"
+echo "  Architectures:"
+echo "    $APP_ARCH_INFO"
+echo "    $CLI_ARCH_INFO"
+if [ "$GOPLAY_ARCHS" = "universal" ]; then
+    for arch in arm64 x86_64; do
+        if [[ "$APP_ARCH_INFO" != *"$arch"* ]] || [[ "$CLI_ARCH_INFO" != *"$arch"* ]]; then
+            echo "ERROR: Universal build missing expected architecture '$arch'" >&2
+            exit 1
+        fi
+    done
+fi
 echo "  Designated Requirement:"
 codesign -d -r- "$APP_BUNDLE" 2>&1 | sed 's/^/    /'

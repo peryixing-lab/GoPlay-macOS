@@ -559,9 +559,59 @@ func withConnectedClient<T>(_ body: (GoPlayClient, GoPlayDeviceSummary) throws -
     }
 }
 
-private var watchShouldStop: sig_atomic_t = 0
+/// Thread-safe synchronization state shared between the CLI watch loop,
+/// HID/BLE background callbacks, and the SIGINT dispatch source.
+private final class WatchRuntimeState: @unchecked Sendable {
+    private let lock = NSLock()
+    private let runLoop: CFRunLoop
+    private var pendingLiveRead = false
+    private var shouldStop = false
+
+    init(runLoop: CFRunLoop) {
+        self.runLoop = runLoop
+    }
+
+    func markPendingLiveRead() {
+        lock.lock()
+        pendingLiveRead = true
+        lock.unlock()
+        CFRunLoopWakeUp(runLoop)
+    }
+
+    func consumePendingLiveRead() -> Bool {
+        lock.lock()
+        let wasPending = pendingLiveRead
+        pendingLiveRead = false
+        lock.unlock()
+        return wasPending
+    }
+
+    func requestStop() {
+        lock.lock()
+        shouldStop = true
+        lock.unlock()
+        CFRunLoopWakeUp(runLoop)
+    }
+
+    var isStopRequested: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return shouldStop
+    }
+
+    func printLine(_ text: String) {
+        lock.lock()
+        print(text)
+        fflush(stdout)
+        lock.unlock()
+    }
+}
 
 func runWatchCommand() -> Int32 {
+    guard let mainRunLoop = CFRunLoopGetCurrent() else {
+        fputs("错误: 无法获取当前 CFRunLoop。\n", stderr)
+        return 2
+    }
     let client = GoPlayClient()
     let access = GoPlayAccessStatus.current()
     let bleAccess = GoPlayBluetoothAccessStatus.current()
@@ -572,58 +622,61 @@ func runWatchCommand() -> Int32 {
         let initial = try client.readSnapshot()
         let stageIdx = initial.profile.activeDpiStage
         let stageDpi = initial.profile.dpiStages[stageIdx].dpiX
-        print("已连接 \(summary.productName) (\(summary.product.modeName))，正在监听鼠标事件 (Ctrl+C 退出)...")
-        print("初始状态: 配置 \(initial.activeProfileIndex + 1) | 档位 \(stageIdx + 1) (\(stageDpi) DPI)")
-        fflush(stdout)
+        let watchState = WatchRuntimeState(runLoop: mainRunLoop)
+        watchState.printLine("已连接 \(summary.productName) (\(summary.product.modeName))，正在监听鼠标事件 (Ctrl+C 退出)...")
+        watchState.printLine("初始状态: 配置 \(initial.activeProfileIndex + 1) | 档位 \(stageIdx + 1) (\(stageDpi) DPI)")
 
-        var pendingLiveRead = false
         var lastKnownProfile = initial.activeProfileIndex
         var lastKnownStage = stageIdx
 
         client.onRawInputReport = { bytes in
-            print("  [RAW] \(GoPlayFrame.hexString(bytes))")
-            fflush(stdout)
+            watchState.printLine("  [RAW] \(GoPlayFrame.hexString(bytes))")
         }
         client.onHardwareEvent = { event, _ in
-            print("  [EVENT] \(event)")
-            fflush(stdout)
+            watchState.printLine("  [EVENT] \(event)")
             switch event {
             case .dpiButtonPressed, .profileButtonPressed, .stateChanged, .dongleLinkChanged(isAwake: true):
-                pendingLiveRead = true
+                watchState.markPendingLiveRead()
             case .batteryLevel, .powerState, .dongleLinkChanged(isAwake: false):
                 break
             }
         }
         client.onDeviceRemoved = {
-            print("\n设备已断开连接。")
-            fflush(stdout)
-            watchShouldStop = 1
+            watchState.printLine("\n设备已断开连接。")
+            watchState.requestStop()
         }
 
-        watchShouldStop = 0
-        let prevHandler = signal(SIGINT) { _ in
-            watchShouldStop = 1
+        let prevSigInt = signal(SIGINT, SIG_IGN)
+        let sigQueue = DispatchQueue(label: "com.local.huawei-goplay.cli-signal")
+        let sigSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
+        sigSource.setEventHandler {
+            watchState.requestStop()
         }
-        defer { _ = signal(SIGINT, prevHandler) }
+        sigSource.resume()
+        defer {
+            sigSource.cancel()
+            _ = signal(SIGINT, prevSigInt)
+        }
 
         var lastPoll = Date()
-        while watchShouldStop == 0 {
+        while !watchState.isStopRequested {
             CFRunLoopRunInMode(.defaultMode, 0.25, true)
+            if watchState.isStopRequested { break }
             let now = Date()
-            if pendingLiveRead || now.timeIntervalSince(lastPoll) >= 1.5 {
-                if pendingLiveRead {
-                    pendingLiveRead = false
+            let triggered = watchState.consumePendingLiveRead()
+            if triggered || now.timeIntervalSince(lastPoll) >= 1.5 {
+                if triggered {
                     Thread.sleep(forTimeInterval: 0.05)
+                    if watchState.isStopRequested { break }
                 }
                 lastPoll = Date()
-                if let live = try? client.readLiveState() {
+                if let live = try? client.readLiveState(), !watchState.isStopRequested {
                     let sIdx = live.profile.activeDpiStage
                     if live.activeProfileIndex != lastKnownProfile || sIdx != lastKnownStage {
                         lastKnownProfile = live.activeProfileIndex
                         lastKnownStage = sIdx
                         let st = live.profile.dpiStages[sIdx]
-                        print("  [SYNC] 配置 \(live.activeProfileIndex + 1) | 档位 \(sIdx + 1) (\(st.dpiX) DPI)")
-                        fflush(stdout)
+                        watchState.printLine("  [SYNC] 配置 \(live.activeProfileIndex + 1) | 档位 \(sIdx + 1) (\(st.dpiX) DPI)")
                     }
                 }
             }

@@ -14,9 +14,9 @@ echo "[1/5] Building HUAWEI GoPlay.app and goplay-cli..."
 
 codesign --verify --deep --strict "$APP_BUNDLE"
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 if [ -f "$APP_BUNDLE/Contents/Info.plist" ]; then
-    VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || echo "0.2.0")"
+    VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || echo "0.2.1")"
 fi
 
 DMG_OUT="$DIST_DIR/HUAWEI-GoPlay-macOS-${VERSION}.dmg"

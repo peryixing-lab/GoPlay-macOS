@@ -81,14 +81,18 @@
 git clone https://github.com/peryixing-lab/GoPlay-macOS.git
 cd GoPlay-macOS
 
-# 调试编译并运行离线协议编解码自检
+# 调试编译并运行标准单元测试与离线协议自检
 swift build
+swift test
 .build/debug/goplay-cli self-test
 
-# 仅构建 Release 应用与 CLI 到 dist/
+# 构建 Release Universal Binary（arm64 + x86_64）应用与 CLI 到 dist/
 ./scripts/build_app.sh
 
-# 完整生成可分发安装包（dist/HUAWEI-GoPlay-macOS-0.2.0.dmg 与 .pkg）
+# 本地快速单架构调试打包可使用 native：
+# GOPLAY_ARCHS=native ./scripts/build_app.sh
+
+# 完整生成可分发 Universal 安装包（dist/HUAWEI-GoPlay-macOS-0.2.1.dmg 与 .pkg）
 ./scripts/package_installer.sh
 
 # 如已有 Apple Developer ID 证书，也可显式指定签名身份：
@@ -130,10 +134,11 @@ goplay-cli self-test              # 运行无硬件依赖的离线协议/宏编�
 | [`Sources/GoPlayCore/GoPlayHIDSession.swift`](Sources/GoPlayCore/GoPlayHIDSession.swift) | 专用后台 `CFRunLoop` 常驻连接与无重入命令队列，保障实体按键切换实时通知不丢失 |
 | [`Sources/GoPlayCore/GoPlayKeyProtocol.swift`](Sources/GoPlayCore/GoPlayKeyProtocol.swift) | 3 字节按键指令编码、`cmd 0x07/0x08/0x09` 键表映射、macOS 键码对照、硬件宏 `0x55AA` 打包与存储 |
 | [`Sources/GoPlayCore/GoPlayProfileStore.swift`](Sources/GoPlayCore/GoPlayProfileStore.swift) | 本地自定义配置文件集合（名称、板载槽位与键表快照）持久化存储 |
-| [`Sources/GoPlayApp/`](Sources/GoPlayApp/) | 原生 SwiftUI 桌面界面、菜单栏面板、`MouseViewModel` 状态联动引擎与设备图示资源 |
+| [`Sources/GoPlayApp/`](Sources/GoPlayApp/) | 原生 SwiftUI 桌面界面、[`ViewModel/`](Sources/GoPlayApp/ViewModel/) 领域状态引擎、[`Views/`](Sources/GoPlayApp/Views/) 模块化视图与设备图示资源 |
 | [`Sources/GoPlayCLI/main.swift`](Sources/GoPlayCLI/main.swift) | `goplay-cli` 命令行控制、事件监听与全套离线自检实现 |
+| [`Tests/GoPlayCoreTests/`](Tests/GoPlayCoreTests/) | 基于 Swift Testing 的标准 SwiftPM 单元测试套件（协议、键表宏重排、配置存储、BLE 与会话生命周期） |
 | [`docs/protocol.md`](docs/protocol.md) | 详尽的 USB HID 与 BLE GATT 协议、寄存器偏移、键码与硬件事件逆向规格说明 |
-| [`scripts/build_app.sh`](scripts/build_app.sh) | 编译 Release 目标、组装 `HUAWEI GoPlay.app` 并执行持久化本地代码签名（保持 TCC 授权） |
+| [`scripts/build_app.sh`](scripts/build_app.sh) | 默认编译 Universal Binary（`arm64` + `x86_64`）Release 目标、组装 `HUAWEI GoPlay.app` 并执行持久化本地代码签名 |
 | [`scripts/package_installer.sh`](scripts/package_installer.sh) | 构建可分发 `.dmg` 镜像与 `.pkg` 安装包 |
 
 ---

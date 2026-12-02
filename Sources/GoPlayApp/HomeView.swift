@@ -13,7 +13,7 @@ struct HomeView: View {
                 deviceCard
                 if viewModel.errorMessage != nil
                     || viewModel.hasStaleInputMonitoringEntry
-                    || (!viewModel.accessStatus.isGranted && viewModel.snapshot == nil && !GoPlayHIDClient.enumerateDevices().isEmpty)
+                    || (!viewModel.accessStatus.isGranted && viewModel.snapshot == nil && viewModel.hasUSBOrDongleDevice)
                     || (viewModel.bluetoothAccessStatus.isDeniedOrRestricted && viewModel.snapshot == nil) {
                     statusNoticeStrip
                 } else if let banner = viewModel.statusBanner {
@@ -44,7 +44,7 @@ struct HomeView: View {
             HStack(spacing: 10) {
                 if let snap = viewModel.snapshot {
                     HStack(spacing: 4) {
-                        Image(systemName: batteryIconName(for: snap.battery))
+                        Image(systemName: goPlayBatteryIconName(for: snap.battery))
                             .font(.system(size: 16))
                             .foregroundStyle(snap.battery.isCharging ? GoPlayTheme.onlineGreen : GoPlayTheme.textPrimary)
                         Text("\(snap.battery.percentage)%")
@@ -54,31 +54,7 @@ struct HomeView: View {
                     }
                     .help("电池电量：\(snap.battery.percentage)%（\(snap.battery.stateDescription)）")
 
-                    if snap.device.product.isBluetooth {
-                        if let bleImg = ResourceLoader.swiftUIImage(named: "bluetooth_ico") {
-                            bleImg
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 18, height: 18)
-                                .help(snap.device.product.modeName)
-                        } else {
-                            Image(systemName: "dot.radiowaves.left.and.right")
-                                .font(.system(size: 14))
-                                .foregroundStyle(GoPlayTheme.huaweiBlue)
-                                .help(snap.device.product.modeName)
-                        }
-                    } else if snap.device.product.isDongle, let dongleImg = ResourceLoader.swiftUIImage(named: "dongle_ico") {
-                        dongleImg
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 18, height: 18)
-                            .help(snap.device.product.modeName)
-                    } else {
-                        Image(systemName: "cable.connector")
-                            .font(.system(size: 14))
-                            .foregroundStyle(GoPlayTheme.textPrimary)
-                            .help(snap.device.product.modeName)
-                    }
+                    ConnectionModeIconView(product: snap.device.product)
                 } else {
                     Image(systemName: "battery.0")
                         .font(.system(size: 16))
@@ -211,16 +187,5 @@ struct HomeView: View {
                 .fill(Color(red: 240 / 255, green: 252 / 255, blue: 245 / 255))
                 .shadow(color: Color.black.opacity(0.06), radius: 8, y: 2)
         )
-    }
-
-    private func batteryIconName(for battery: GoPlayBatteryInfo) -> String {
-        if battery.isCharging { return "battery.100.bolt" }
-        switch battery.percentage {
-        case 80...100: return "battery.100"
-        case 55..<80: return "battery.75"
-        case 30..<55: return "battery.50"
-        case 15..<30: return "battery.25"
-        default: return "battery.0"
-        }
     }
 }

@@ -55,7 +55,7 @@ struct MenuBarView: View {
                 Text("“输入监控”旧签名授权需更新")
             } else if viewModel.bluetoothAccessStatus.isDeniedOrRestricted && !viewModel.accessStatus.isGranted {
                 Text("需要“输入监控”或“蓝牙”权限")
-            } else if !viewModel.accessStatus.isGranted && !GoPlayHIDClient.enumerateDevices().isEmpty {
+            } else if !viewModel.accessStatus.isGranted && viewModel.hasUSBOrDongleDevice {
                 Text("需要“输入监控”权限")
             } else {
                 Text("未检测到唤醒的华为鼠标")
