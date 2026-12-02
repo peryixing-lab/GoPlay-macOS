@@ -3,6 +3,7 @@
 > Sources:
 > - Static disassembly & resource extraction of `HUAWEI GoPlay_13.0.5.185.exe` (`HUAWEI GoPlay.exe`, `evsBleCommunit.dll`, `Driver/*.inf`, `DefaultData/*`)
 > - Live USB HID verification on macOS against `HUAWEI Mouse CD28` (`VID 0x12D1`, `PID 0x10DD`, Firmware `CD28S 1.0.0.97`)
+> - Live BLE GATT verification on macOS against `HUAWEI Mouse CD28-80` (`7060C04A-1C61-968C-1840-535522CF426D`, Firmware `CD28 1.0.0.97`)
 
 ---
 
@@ -12,6 +13,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `CD28` / `CD28S` | 华为星跃鼠标 GT（专业版 / 竞技版） | Wired USB | `0x12D1` | `0x10DA`, `0x10DC` | `0x04` (`UsagePage 0xFFB0`) |
 | `CD28` / `CD28S` | 华为星跃鼠标 GT（专业版 / 竞技版） | NearLink (星闪) Dongle | `0x12D1` | `0x10DB`, `0x10DD` | `0x05` (`UsagePage 0xFFB3`) |
+| `CD28` / `CD28S` | 华为星跃鼠标 GT（专业版 / 竞技版） | Bluetooth LE (GATT) | — | — | `0x04` (wrapped with `0x2E` prefix) |
 
 - Firmware / OTA tools (`Mouse_USB_OTA_DA/DC.exe`, `Dongle_Mouse_OTA_DB/DD.exe`) target HiSilicon NearLink chips (`BS20_P2`, `BS21_P2E`, `BS22_P2`, `BS26_P2`).
 - `Driver/VkmHid_310A.sys` (`VID_6666&PID_310A`) is only a Windows virtual keyboard/mouse driver for software-side macro injection (`DrvInDll.dll`), not a hardware driver for the mouse.
@@ -142,4 +144,29 @@ When physical mouse buttons are pressed or power/link state changes, the firmwar
   - `0x0700..0x0764`: Battery percentage (`cmdWord - 0x0700`).
   - `0x0D00..0x0DFF`: Power/charging state (`cmdWord - 0x0D00`).
   - `low == 0x0C` with `high` in `{0x00, 0x01, 0xFF}`: Dongle link / wake status (`high != 0`).
-- **Report ID `0x03`**: `bytes[2] == 0x0D` carries power state in `bytes[1]`; `bytes[2] == 0x08` carries dongle wake link (`bytes[1] == 0xFF`).
+- **Report ID `0x03`**: `bytes[2] == 0x0D` carries power state in `bytes[1]`; `bytes[2] == 0x08` carries dongle wake link (`bytes[1] == 0xFF`) over HID or charging state (`0xFF` = charging, `0x00` = discharging) over BLE; `bytes[2] == 0x04` carries DPI/profile button press (`0x01/0x02` = DPI, `0x03` = profile); `bytes[2] == 0x05` carries active profile; `bytes[2] == 0x07` carries battery percentage (`0..100`).
+
+---
+
+## 7. Bluetooth LE (BLE GATT) Transport (`evsBleCommunit.dll` / `HUAWEI GoPlay.exe`)
+
+Reverse-engineered from `evsBleCommunit.dll` (`.rdata` `0x10024fb4..0x10024fe3`, `0x10012470`, `0x100140d0`, `0x100147f0`, `0x10016fc0`) and `HUAWEI GoPlay.exe` (`0x4f4561`, `0x4f14e0`, `0x5085ec..0x5089c5`):
+
+### Vendor GATT UUIDs
+- **Service UUID**: `7060C04A-1C61-968C-1840-535522CF426D` (reversed-order fallback: `6D42CF22-5553-4018-968C-1C617060C04A`)
+- **TX Characteristic** (Write Without Response when MTU permits): `7060C14A-1C61-968C-1840-535522CF426D`
+- **RX Characteristic** (Notify): `7060C24A-1C61-968C-1840-535522CF426D`
+- **Optional Fallbacks**: Standard HID Service (`0x1812`) for enumerating macOS system-paired BLE mice, and Battery Service (`0x180F` / `0x2A19`) as battery fallback.
+
+### Session Handshake & Framing
+1. Subscribe to RX notifications (`setNotifyValue(true)`).
+2. Write 2-byte enable handshake `[0x01, 0x00]` to TX (`TestDeviceIsConnected`).
+3. Optional StdMbb (`0x2C`) firmware version query: write `[0x2C, 0x06, 0x01]` to TX; RX replies `[0x2C, ..., <null-terminated ASCII version at bytes[4...]>]`.
+4. **Mouse Commands (`0x2E` BleMouse prefix)**:
+   - Prepend `0x2E` to the standard 64-byte GoPlay command frame (total 65 bytes), using **`reportId = 0x04`** (`HUAWEI GoPlay.exe 0x4f4561`).
+   - Command `0xAA` (Dongle online ping) is **not** sent over BLE (`0x4f14e0`).
+   - Response matching strips the leading `0x2E` and matches a 64-byte frame on bytes `[0, 3, 5, 6]` (for `cmd 0xF9`, bytes `[0, 3]` since `[4..17]` carry the ASCII firmware string).
+   - Commit delay before `cmd 0x02` is `15 ms` (`configCommitDelaySeconds`) for BLE reliability.
+5. **Async Synchro Notifications**: RX frames starting with `0x2E 0x03 <val> <tag>` notify DPI switches (`tag=0x04`), active profile (`tag=0x05`), battery percentage (`tag=0x07`), charging state (`tag=0x08`: `0xFF` charging / `0x00` discharging), and power state (`tag=0x0D`).
+6. **Model Identification**: `CD28` Pro firmware can report `"CD28S 1.0.0.97"`, so BLE advertised name (`HUAWEI Mouse CD28-...` vs `CD28S`) takes priority over the firmware string.
+7. **macOS Permissions**: BLE GATT uses `CoreBluetooth` (`NSBluetoothAlwaysUsageDescription`) and does **not** require macOS Input Monitoring (`kIOHIDRequestTypeListenEvent`).

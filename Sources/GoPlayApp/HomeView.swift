@@ -11,7 +11,10 @@ struct HomeView: View {
             VStack(spacing: 18) {
                 Spacer()
                 deviceCard
-                if !viewModel.accessStatus.isGranted || viewModel.errorMessage != nil {
+                if viewModel.errorMessage != nil
+                    || viewModel.hasStaleInputMonitoringEntry
+                    || (!viewModel.accessStatus.isGranted && viewModel.snapshot == nil && !GoPlayHIDClient.enumerateDevices().isEmpty)
+                    || (viewModel.bluetoothAccessStatus.isDeniedOrRestricted && viewModel.snapshot == nil) {
                     statusNoticeStrip
                 } else if let banner = viewModel.statusBanner {
                     homeBannerStrip(text: banner)
@@ -51,7 +54,20 @@ struct HomeView: View {
                     }
                     .help("电池电量：\(snap.battery.percentage)%（\(snap.battery.stateDescription)）")
 
-                    if snap.device.product.isDongle, let dongleImg = ResourceLoader.swiftUIImage(named: "dongle_ico") {
+                    if snap.device.product.isBluetooth {
+                        if let bleImg = ResourceLoader.swiftUIImage(named: "bluetooth_ico") {
+                            bleImg
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 18, height: 18)
+                                .help(snap.device.product.modeName)
+                        } else {
+                            Image(systemName: "dot.radiowaves.left.and.right")
+                                .font(.system(size: 14))
+                                .foregroundStyle(GoPlayTheme.huaweiBlue)
+                                .help(snap.device.product.modeName)
+                        }
+                    } else if snap.device.product.isDongle, let dongleImg = ResourceLoader.swiftUIImage(named: "dongle_ico") {
                         dongleImg
                             .resizable()
                             .scaledToFit()
@@ -126,15 +142,15 @@ struct HomeView: View {
 
     private var statusNoticeStrip: some View {
         HStack(spacing: 10) {
-            Image(systemName: viewModel.accessStatus.isGranted ? "exclamationmark.circle.fill" : "lock.shield.fill")
+            Image(systemName: viewModel.needsInputMonitoringAttention ? "lock.shield.fill" : "exclamationmark.circle.fill")
                 .foregroundStyle(.orange)
-            Text(viewModel.errorMessage ?? "需要 macOS“输入监控”权限以连接鼠标")
+            Text(viewModel.errorMessage ?? "需要 macOS“输入监控”权限以通过 USB / 星闪接收器连接鼠标")
                 .font(.system(size: 12))
                 .foregroundStyle(GoPlayTheme.textSecondary)
                 .lineLimit(2)
 
-            if !viewModel.accessStatus.isGranted {
-                Button("权限引导...") {
+            if viewModel.needsInputMonitoringAttention {
+                Button(viewModel.hasStaleInputMonitoringEntry ? "更新授权..." : "权限引导...") {
                     viewModel.reopenPermissionOnboarding()
                 }
                 .buttonStyle(.borderedProminent)
@@ -143,6 +159,13 @@ struct HomeView: View {
 
                 Button("系统设置") {
                     viewModel.openInputMonitoringSettings()
+                }
+                .controlSize(.small)
+            }
+
+            if viewModel.bluetoothAccessStatus.isDeniedOrRestricted {
+                Button("蓝牙设置") {
+                    viewModel.openBluetoothSettings()
                 }
                 .controlSize(.small)
             }

@@ -55,6 +55,8 @@ enum MouseFinish: String, CaseIterable, Identifiable {
 @MainActor
 final class MouseViewModel: ObservableObject {
     @Published private(set) var accessStatus: GoPlayAccessStatus
+    @Published private(set) var bluetoothAccessStatus: GoPlayBluetoothAccessStatus
+    @Published private(set) var hasStaleInputMonitoringEntry: Bool = false
     @Published private(set) var snapshot: GoPlaySnapshot?
     @Published var draftProfile: GoPlayProfile?
     @Published var draftKeyTable: GoPlayKeyTable?
@@ -148,7 +150,6 @@ final class MouseViewModel: ObservableObject {
     private var hasUserSelectedFinish: Bool
     private static let finishDefaultsKey = "com.local.huawei-goplay.mouseFinish"
 
-    let buttonLabels = ["主键", "次键", "中键", "前进", "后退"]
     let sniperKeyOptions: [(index: UInt8, label: String)] = [
         (5, "无"),
         (3, "前进键"),
@@ -176,7 +177,7 @@ final class MouseViewModel: ObservableObject {
     private var profileSyncWorkItem: DispatchWorkItem?
     private var syncedBadgeWorkItem: DispatchWorkItem?
     private var statusBannerWorkItem: DispatchWorkItem?
-    private var previousSnapshotSniperState: (key: UInt8, dpi: Int)? = nil
+    private var hasDismissedPermissionOnboarding: Bool = false
 
     private var isUserEditingInFlight: Bool {
         isSaving || pendingProfileSync || pendingKeySync || profileSyncWorkItem != nil
@@ -191,8 +192,12 @@ final class MouseViewModel: ObservableObject {
         self.macros = mStore.load()
 
         let currentAccess = GoPlayAccessStatus.current()
+        let currentBleAccess = GoPlayBluetoothAccessStatus.current()
         self.accessStatus = currentAccess
-        self.showPermissionOnboarding = !currentAccess.isGranted
+        self.bluetoothAccessStatus = currentBleAccess
+        // Defer Input Monitoring onboarding until an initial refresh actually fails due to .notPermitted
+        // (so Bluetooth LE connections work out of the box even when a USB/NearLink dongle is plugged in).
+        self.showPermissionOnboarding = false
 
         if let savedRaw = UserDefaults.standard.string(forKey: Self.finishDefaultsKey),
            let savedFinish = MouseFinish(rawValue: savedRaw) {
@@ -216,9 +221,7 @@ final class MouseViewModel: ObservableObject {
         hidSession.start()
 
         setupAppActivationObserver()
-        if currentAccess.isGranted {
-            refresh(forceResetDraft: true)
-        }
+        refresh(forceResetDraft: true)
         startPollingTimers()
     }
 
@@ -239,6 +242,20 @@ final class MouseViewModel: ObservableObject {
     }
 
     // MARK: - Computed Properties
+
+    var isBluetoothConnected: Bool {
+        snapshot?.device.product.isBluetooth == true
+    }
+
+    var canAttemptDeviceCommunication: Bool {
+        accessStatus.isGranted
+            || isBluetoothConnected
+            || (snapshot == nil && !bluetoothAccessStatus.isDeniedOrRestricted)
+    }
+
+    var needsInputMonitoringAttention: Bool {
+        (!accessStatus.isGranted && !isBluetoothConnected) || hasStaleInputMonitoringEntry
+    }
 
     var savedProfiles: [GoPlaySavedProfile] {
         profileCollection.profiles
@@ -308,7 +325,7 @@ final class MouseViewModel: ObservableObject {
         liveSyncTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                guard self.accessStatus.isGranted,
+                guard self.canAttemptDeviceCommunication,
                       !self.isLoading,
                       !self.isLiveSyncing,
                       !self.isUserEditingInFlight else {
@@ -333,7 +350,7 @@ final class MouseViewModel: ObservableObject {
         fullRefreshTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                guard self.accessStatus.isGranted,
+                guard self.canAttemptDeviceCommunication,
                       !self.isLoading,
                       !self.isLiveSyncing,
                       !self.isUserEditingInFlight else {
@@ -358,16 +375,25 @@ final class MouseViewModel: ObservableObject {
 
     private func handleAppDidBecomeActive() {
         let wasGranted = accessStatus.isGranted
+        let wasBleAllowed = bluetoothAccessStatus.isAllowed
+        let wasStale = hasStaleInputMonitoringEntry
         checkPermission()
         if !wasGranted && accessStatus.isGranted {
             showPermissionOnboarding = false
             hasOpenedPermissionSettings = false
+            hasStaleInputMonitoringEntry = false
             errorMessage = nil
             statusBanner = "输入监控权限已开启，正在连接鼠标..."
             refresh(forceResetDraft: true)
-        } else if accessStatus.isGranted && snapshot != nil && !isUserEditingInFlight && !isLoading && !isLiveSyncing {
+        } else if !wasBleAllowed && bluetoothAccessStatus.isAllowed {
+            errorMessage = nil
+            statusBanner = "蓝牙访问权限已开启，正在连接鼠标..."
+            refresh(forceResetDraft: true)
+        } else if wasStale && !isLoading {
+            refresh(forceResetDraft: true)
+        } else if canAttemptDeviceCommunication && snapshot != nil && !isUserEditingInFlight && !isLoading && !isLiveSyncing {
             syncLiveStateFromHardware(triggeredByHardwareEvent: false)
-        } else if accessStatus.isGranted && snapshot == nil && !isLoading {
+        } else if canAttemptDeviceCommunication && snapshot == nil && !isLoading {
             refresh(forceResetDraft: true)
         }
     }
@@ -376,6 +402,11 @@ final class MouseViewModel: ObservableObject {
 
     func checkPermission() {
         accessStatus = GoPlayAccessStatus.current()
+        bluetoothAccessStatus = GoPlayBluetoothAccessStatus.current()
+    }
+
+    func openBluetoothSettings() {
+        GoPlayBluetoothAccessStatus.openBluetoothSettings()
     }
 
     func requestInputMonitoringPermission() {
@@ -414,6 +445,7 @@ final class MouseViewModel: ObservableObject {
         if accessStatus.isGranted {
             showPermissionOnboarding = false
             hasOpenedPermissionSettings = false
+            hasStaleInputMonitoringEntry = false
             errorMessage = nil
             statusBanner = "输入监控权限已就绪，正在读取鼠标配置..."
             refresh(forceResetDraft: true)
@@ -423,8 +455,9 @@ final class MouseViewModel: ObservableObject {
     }
 
     func dismissPermissionOnboarding() {
+        hasDismissedPermissionOnboarding = true
         showPermissionOnboarding = false
-        if accessStatus.isGranted {
+        if canAttemptDeviceCommunication {
             refresh(forceResetDraft: true)
         }
     }
@@ -464,23 +497,30 @@ final class MouseViewModel: ObservableObject {
 
         let readSyncGen = syncGeneration
         let readKeyGen = keySyncGeneration
+        let allowActiveScan = !silentTransientErrors
 
-        hidSession.perform({ client in
-            try client.readSnapshot()
+        hidSession.perform(autoConnect: false, { client in
+            if !client.isConnected {
+                _ = try client.connect(
+                    allowBluetoothFallback: true,
+                    allowBluetoothActiveScan: allowActiveScan
+                )
+            }
+            return try client.readSnapshot()
         }, completion: { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isLoading = false
                 switch result {
                 case .success(let snap):
-                    self.accessStatus = GoPlayAccessStatus.current()
-                    if self.accessStatus.isGranted {
+                    self.checkPermission()
+                    self.hasStaleInputMonitoringEntry = false
+                    if self.accessStatus.isGranted || snap.device.product.isBluetooth {
                         self.showPermissionOnboarding = false
                     }
                     let previousSnap = self.snapshot
                     self.snapshot = snap
                     self.lastLivePollAt = Date()
-                    self.previousSnapshotSniperState = (snap.profile.sniperKeyIndex, snap.profile.sniperDpi)
                     let matched = self.profileCollection.resolveSelectedProfile(hardwareActiveSlot: snap.activeProfileIndex)
                     if matched.rawBytes == nil || (forceResetDraft && matched.onboardSlot == snap.activeProfileIndex && !self.pendingProfileSync) {
                         self.profileCollection.updateRawBytes(for: matched.id, from: snap.profile)
@@ -536,8 +576,22 @@ final class MouseViewModel: ObservableObject {
                     }
 
                 case .failure(let error):
+                    self.checkPermission()
+                    if let goErr = error as? GoPlayError, goErr == .notPermitted {
+                        if self.accessStatus.isGranted {
+                            self.hasStaleInputMonitoringEntry = true
+                            self.errorMessage = "检测到系统保留了旧版签名的“输入监控”记录，请打开系统设置移除旧的 HUAWEI GoPlay 条目后重新添加。"
+                        } else {
+                            self.hasStaleInputMonitoringEntry = false
+                            self.errorMessage = goErr.localizedDescription
+                        }
+                        if self.snapshot == nil && !self.hasDismissedPermissionOnboarding {
+                            self.showPermissionOnboarding = true
+                        }
+                        return
+                    }
+                    self.hasStaleInputMonitoringEntry = false
                     let message = error.localizedDescription
-                    self.accessStatus = GoPlayAccessStatus.current()
                     if silentTransientErrors,
                        self.snapshot != nil,
                        let goErr = error as? GoPlayError,
@@ -553,7 +607,7 @@ final class MouseViewModel: ObservableObject {
     }
 
     private func handleHardwareEvent(_ event: GoPlayHardwareEvent) {
-        guard accessStatus.isGranted else { return }
+        guard accessStatus.isGranted || isBluetoothConnected else { return }
         switch event {
         case .dpiButtonPressed:
             scheduleHardwareSync(after: 0.05, triggeredByHardwareEvent: true)
@@ -625,7 +679,7 @@ final class MouseViewModel: ObservableObject {
     }
 
     func syncLiveStateFromHardware(triggeredByHardwareEvent: Bool) {
-        guard accessStatus.isGranted,
+        guard accessStatus.isGranted || isBluetoothConnected,
               !isLoading,
               !isSaving,
               !isLiveSyncing,
@@ -656,6 +710,11 @@ final class MouseViewModel: ObservableObject {
                         return
                     }
 
+                    if live.device.id != existingSnapshot.device.id || live.device.product != existingSnapshot.device.product {
+                        self.refresh(forceResetDraft: true, silentTransientErrors: true)
+                        return
+                    }
+
                     let activeSlotChanged = (live.activeProfileIndex != existingSnapshot.activeProfileIndex)
                     let profileChanged = (live.profile != existingSnapshot.profile) || (self.draftProfile != live.profile)
                     let stageChanged = (self.lastBannerDpiStage?.stage != live.profile.activeDpiStage)
@@ -672,7 +731,6 @@ final class MouseViewModel: ObservableObject {
                         )
                         self.draftProfile = live.profile
                         self.selectedDpiStageIndex = live.profile.activeDpiStage
-                        self.previousSnapshotSniperState = (live.profile.sniperKeyIndex, live.profile.sniperDpi)
                         self.lastBannerDpiStage = (live.activeProfileIndex, live.profile.activeDpiStage)
                         if Date().timeIntervalSince(self.lastLocalWriteAt) > 0.35 {
                             self.showAutoDismissStatusBanner("鼠标已切换至「\(matched.name)」")
@@ -690,7 +748,6 @@ final class MouseViewModel: ObservableObject {
                     }
                     if profileChanged {
                         self.draftProfile = live.profile
-                        self.previousSnapshotSniperState = (live.profile.sniperKeyIndex, live.profile.sniperDpi)
                         if let sel = self.selectedProfile, sel.onboardSlot == live.activeProfileIndex {
                             self.profileCollection.updateRawBytes(for: sel.id, from: live.profile)
                             self.persistProfiles()
@@ -718,9 +775,23 @@ final class MouseViewModel: ObservableObject {
                     }
 
                 case .failure(let error):
-                    if let goErr = error as? GoPlayError, case .notPermitted = goErr {
-                        self.accessStatus = GoPlayAccessStatus.current()
-                        self.errorMessage = goErr.localizedDescription
+                    self.checkPermission()
+                    if let goErr = error as? GoPlayError {
+                        switch goErr {
+                        case .notPermitted:
+                            if self.accessStatus.isGranted {
+                                self.hasStaleInputMonitoringEntry = true
+                                self.errorMessage = "检测到系统保留了旧版签名的“输入监控”记录，请打开系统设置移除旧的 HUAWEI GoPlay 条目后重新添加。"
+                            } else {
+                                self.errorMessage = goErr.localizedDescription
+                            }
+                        case .bluetoothUnauthorized:
+                            self.errorMessage = goErr.localizedDescription
+                        case .mouseAsleep:
+                            self.snapshot = existingSnapshot.updating(isAwake: false)
+                        default:
+                            break
+                        }
                     }
                 }
             }
@@ -858,7 +929,6 @@ final class MouseViewModel: ObservableObject {
                     self.lastLivePollAt = Date()
                     self.lastLocalWriteAt = Date()
                     self.lastBannerDpiStage = (updatedSnap.activeProfileIndex, updatedSnap.profile.activeDpiStage)
-                    self.previousSnapshotSniperState = (updatedSnap.profile.sniperKeyIndex, updatedSnap.profile.sniperDpi)
                     if self.syncGeneration == writeGeneration {
                         self.draftProfile = updatedSnap.profile
                     }
@@ -1678,9 +1748,15 @@ final class MouseViewModel: ObservableObject {
                 return "  - \(btn.title): \(code.displayName(macros: macros)) [\(code.hex6)]"
             }
             .joined(separator: "\n")
+        let transportLine: String
+        if snap.device.product.isBluetooth {
+            transportLine = "BLE: \(snap.device.productName) UUID=\(snap.device.peripheralIdentifier ?? "N/A")"
+        } else {
+            transportLine = "USB: \(snap.device.productName) VID=\(String(format: "0x%04X", snap.device.vendorID)) PID=\(String(format: "0x%04X", snap.device.productID))"
+        }
         return """
         Model: \(snap.modelDisplayName)
-        USB: \(snap.device.productName) VID=\(String(format: "0x%04X", snap.device.vendorID)) PID=\(String(format: "0x%04X", snap.device.productID))
+        \(transportLine)
         Mode: \(snap.device.product.modeName) (ReportID=\(String(format: "0x%02X", snap.device.product.controlReportID)))
         Firmware: \(snap.firmwareVersion)
         Battery: \(snap.battery.percentage)% (state=\(snap.battery.powerState))

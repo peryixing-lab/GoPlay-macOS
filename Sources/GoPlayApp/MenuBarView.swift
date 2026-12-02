@@ -41,7 +41,7 @@ struct MenuBarView: View {
 
             Divider()
             Menu("回报率：\(snap.profile.pollingRate.label)") {
-                let rates = GoPlayPollingRate.supportedRates(isDongle: snap.device.product.isDongle, current: snap.profile.pollingRate)
+                let rates = GoPlayPollingRate.supportedRates(mode: snap.device.product.connectionMode, current: snap.profile.pollingRate)
                 ForEach(rates) { rate in
                     let prefix = (rate == snap.profile.pollingRate) ? "✓ " : "    "
                     Button("\(prefix)\(rate.label)") {
@@ -51,7 +51,15 @@ struct MenuBarView: View {
                 }
             }
         } else {
-            Text(viewModel.accessStatus.isGranted ? "未检测到唤醒的华为鼠标" : "需要“输入监控”权限")
+            if viewModel.hasStaleInputMonitoringEntry {
+                Text("“输入监控”旧签名授权需更新")
+            } else if viewModel.bluetoothAccessStatus.isDeniedOrRestricted && !viewModel.accessStatus.isGranted {
+                Text("需要“输入监控”或“蓝牙”权限")
+            } else if !viewModel.accessStatus.isGranted && !GoPlayHIDClient.enumerateDevices().isEmpty {
+                Text("需要“输入监控”权限")
+            } else {
+                Text("未检测到唤醒的华为鼠标")
+            }
             if let err = viewModel.errorMessage {
                 Text(err)
             }

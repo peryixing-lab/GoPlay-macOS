@@ -5,6 +5,9 @@ import IOKit.hid
 
 public enum GoPlayError: LocalizedError, Equatable, Sendable {
     case notPermitted
+    case bluetoothUnauthorized
+    case bluetoothPoweredOff
+    case bleOperationFailed(String)
     case deviceNotFound
     case mouseAsleep
     case setReportFailed(IOReturn)
@@ -16,14 +19,20 @@ public enum GoPlayError: LocalizedError, Equatable, Sendable {
         switch self {
         case .notPermitted:
             return "macOS 拒绝了 HID 访问（需要“输入监控”权限，错误码 0xE00002E2）。"
+        case .bluetoothUnauthorized:
+            return "macOS 拒绝了蓝牙访问权限，请在“系统设置 -> 隐私与安全性 -> 蓝牙”中允许本应用访问蓝牙。"
+        case .bluetoothPoweredOff:
+            return "本机蓝牙已关闭，请开启蓝牙后重试。"
+        case .bleOperationFailed(let detail):
+            return "蓝牙 GATT 通信失败：\(detail)"
         case .deviceNotFound:
-            return "未检测到华为星跃鼠标（USB 有线或星闪接收器 VID 0x12D1）。"
+            return "未检测到华为星跃鼠标（USB 有线、星闪接收器或已连接的蓝牙鼠标）。"
         case .mouseAsleep:
             return "鼠标当前处于休眠或未连接接收器状态，请晃动或点击鼠标唤醒后重试。"
         case .setReportFailed(let ret):
             return String(format: "发送 HID 报文失败：%@ (0x%08X)", Self.ioReturnName(ret), UInt32(bitPattern: ret))
         case .timeout:
-            return "等待鼠标 HID 响应超时。"
+            return "等待鼠标响应超时。"
         case .invalidStatus(let status):
             return String(format: "鼠标返回错误状态码 0x%02X（可能处于休眠或传输无效）。", status)
         case .invalidProfileData(let detail):
@@ -118,7 +127,355 @@ private let sharedHIDRemovalCallback: IOHIDCallback = { context, _, _ in
     box.onDeviceRemoved?()
 }
 
-public final class GoPlayHIDClient {
+public protocol GoPlayTransportClient: AnyObject {
+    var isConnected: Bool { get }
+    var currentDeviceSummary: GoPlayDeviceSummary? { get }
+    var onHardwareEvent: ((GoPlayHardwareEvent, [UInt8]) -> Void)? { get set }
+    var onRawInputReport: (([UInt8]) -> Void)? { get set }
+    var onDeviceRemoved: (() -> Void)? { get set }
+    var configCommitDelaySeconds: TimeInterval { get }
+
+    func disconnect()
+    func sendAndReceive(
+        cmd: GoPlayCommand,
+        length: UInt8,
+        addr: UInt16,
+        payload: [UInt8],
+        useChecksum: Bool,
+        timeoutMs: Int,
+        retries: Int
+    ) throws -> [UInt8]
+    func fallbackFirmwareVersion() -> (version: String, raw: [UInt8])?
+    func fallbackBatteryInfo() -> GoPlayBatteryInfo?
+}
+
+public extension GoPlayTransportClient {
+    var configCommitDelaySeconds: TimeInterval { 0.005 }
+
+    func fallbackFirmwareVersion() -> (version: String, raw: [UInt8])? { nil }
+    func fallbackBatteryInfo() -> GoPlayBatteryInfo? { nil }
+
+    func sendAndReceive(
+        cmd: GoPlayCommand,
+        length: UInt8,
+        addr: UInt16 = 0,
+        payload: [UInt8] = [],
+        useChecksum: Bool = true,
+        timeoutMs: Int = 1000,
+        retries: Int = 2
+    ) throws -> [UInt8] {
+        try sendAndReceive(
+            cmd: cmd,
+            length: length,
+            addr: addr,
+            payload: payload,
+            useChecksum: useChecksum,
+            timeoutMs: timeoutMs,
+            retries: retries
+        )
+    }
+
+    func ensureAwakeIfDongle() throws -> Bool {
+        guard let summary = currentDeviceSummary else { throw GoPlayError.deviceNotFound }
+        guard summary.product.isDongle else { return true }
+        let resp = try sendAndReceive(cmd: .dongleOnlinePing, length: 0x00, addr: 0x0000)
+        return resp.count > 8 && resp[8] == 0xFF
+    }
+
+    func readBattery() throws -> GoPlayBatteryInfo {
+        do {
+            let resp = try sendAndReceive(cmd: .battery, length: 0x06, addr: 0x0000)
+            let info = GoPlayBatteryInfo(respBytes: resp)
+            if info.rawPercentage > 0 {
+                return info
+            }
+            if let fallback = fallbackBatteryInfo() {
+                return fallback
+            }
+            return info
+        } catch {
+            if let fallback = fallbackBatteryInfo() {
+                return fallback
+            }
+            throw error
+        }
+    }
+
+    func readFirmwareVersion() throws -> (version: String, raw: [UInt8]) {
+        if currentDeviceSummary?.product.isBluetooth == true,
+           let stdMbb = fallbackFirmwareVersion(),
+           !stdMbb.version.isEmpty {
+            return stdMbb
+        }
+        do {
+            let resp = try sendAndReceive(cmd: .firmwareVersion, length: 0x00, addr: 0x0000, useChecksum: false)
+            let raw = Array(resp[4..<min(18, resp.count)])
+            let version = GoPlayFrame.asciiString(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !version.isEmpty {
+                return (version, raw)
+            }
+            if let fallback = fallbackFirmwareVersion() {
+                return fallback
+            }
+            return (version, raw)
+        } catch {
+            if let fallback = fallbackFirmwareVersion() {
+                return fallback
+            }
+            throw error
+        }
+    }
+
+    func readDeviceInfoRaw() throws -> [UInt8] {
+        let resp = try sendAndReceive(cmd: .deviceInfo, length: 0x1B, addr: 0x0000)
+        return Array(resp[8..<min(35, resp.count)])
+    }
+
+    func readActiveProfileIndex() throws -> UInt8 {
+        let resp = try sendAndReceive(cmd: .readProfile, length: 0x38, addr: 0x0000)
+        let idx = resp[8]
+        guard Int(idx) < GoPlayConstants.profileCount else {
+            throw GoPlayError.invalidProfileData("Active profile index out of range: \(idx)")
+        }
+        return idx
+    }
+
+    func readProfile(index: UInt8) throws -> GoPlayProfile {
+        guard Int(index) < GoPlayConstants.profileCount else {
+            throw GoPlayError.invalidProfileData("Profile index \(index) out of range (0..4)")
+        }
+        let addr = UInt16(index) << 7
+        let resp = try sendAndReceive(cmd: .readProfile, length: 0x38, addr: addr)
+        var payload = Array(resp[8..<GoPlayConstants.frameSize])
+        payload[0] = index
+        return try GoPlayProfile(bytes: payload)
+    }
+
+    func readProfileLenient(slot: UInt8) throws -> GoPlayProfile? {
+        guard Int(slot) < GoPlayConstants.profileCount else {
+            throw GoPlayError.invalidProfileData("Profile index \(slot) out of range (0..4)")
+        }
+        let addr = UInt16(slot) << 7
+        let resp = try sendAndReceive(cmd: .readProfile, length: 0x38, addr: addr)
+        let payload = Array(resp[8..<GoPlayConstants.frameSize])
+        return GoPlayHIDClient.validateAndNormalizeProfilePayload(payload, slot: slot)
+    }
+
+    /// Reads factory default key table via cmd 0x07 (chunked by <= 56 bytes, data starts at resp[8]).
+    func readDefaultKeyTableRaw(deviceInfo: [UInt8]) -> [UInt8] {
+        let keyCount = GoPlayHIDClient.resolvedKeyCount(from: deviceInfo)
+        let totalBytes = keyCount * 3
+        var out: [UInt8] = []
+        out.reserveCapacity(totalBytes)
+
+        var offset = 0
+        while offset < totalBytes {
+            let chunkLen = min(GoPlayConstants.maxPayloadSize, totalBytes - offset)
+            guard let resp = try? sendAndReceive(
+                cmd: .readDefaultKeys,
+                length: UInt8(chunkLen),
+                addr: UInt16(offset)
+            ) else {
+                return []
+            }
+            let end = min(resp.count, 8 + chunkLen)
+            guard end > 8 else { return [] }
+            out.append(contentsOf: resp[8..<end])
+            offset += chunkLen
+        }
+        return out
+    }
+
+    func readKeyTableRaw(profileIndex: UInt8, deviceInfo: [UInt8]) -> [UInt8] {
+        guard Int(profileIndex) < GoPlayConstants.profileCount else { return [] }
+        let keyCount = GoPlayHIDClient.resolvedKeyCount(from: deviceInfo)
+        let totalBytes = keyCount * 3
+        var out: [UInt8] = []
+        out.reserveCapacity(totalBytes)
+
+        var offset = 0
+        while offset < totalBytes {
+            // Maximum 54 key bytes per frame so length = chunkLen + 2 <= 56.
+            let chunkLen = min(54, totalBytes - offset)
+            let addr = (UInt16(profileIndex) << 8) + UInt16(offset)
+            guard let resp = try? sendAndReceive(
+                cmd: .readKeys,
+                length: UInt8(chunkLen + 2),
+                addr: addr
+            ) else {
+                return []
+            }
+            let chunk = GoPlayHIDClient.extractCmd08KeyChunk(from: resp, expectedLen: chunkLen)
+            guard !chunk.isEmpty else { return [] }
+            out.append(contentsOf: chunk)
+            offset += chunkLen
+        }
+        return out
+    }
+
+    func readLiveState() throws -> GoPlayLiveState {
+        guard let summary = currentDeviceSummary else { throw GoPlayError.deviceNotFound }
+        let awake = try ensureAwakeIfDongle()
+        guard awake else { throw GoPlayError.mouseAsleep }
+
+        let resp0 = try sendAndReceive(cmd: .readProfile, length: 0x38, addr: 0x0000)
+        let activeIndex = resp0[8]
+        guard Int(activeIndex) < GoPlayConstants.profileCount else {
+            throw GoPlayError.invalidProfileData("Active profile index out of range: \(activeIndex)")
+        }
+
+        let profile: GoPlayProfile
+        if activeIndex == 0 {
+            var payload = Array(resp0[8..<GoPlayConstants.frameSize])
+            payload[0] = 0
+            profile = try GoPlayProfile(bytes: payload)
+        } else {
+            profile = try readProfile(index: activeIndex)
+        }
+
+        return GoPlayLiveState(
+            device: summary,
+            isAwake: true,
+            activeProfileIndex: activeIndex,
+            profile: profile
+        )
+    }
+
+    func readSnapshot() throws -> GoPlaySnapshot {
+        guard let summary = currentDeviceSummary else { throw GoPlayError.deviceNotFound }
+        let awake = try ensureAwakeIfDongle()
+        guard awake else { throw GoPlayError.mouseAsleep }
+
+        let battery = try readBattery()
+        let (fwString, fwRaw) = try readFirmwareVersion()
+        let activeIndex = try readActiveProfileIndex()
+        let profile = try readProfile(index: activeIndex)
+        let infoRaw = try readDeviceInfoRaw()
+        let defaultKeyTableRaw = readDefaultKeyTableRaw(deviceInfo: infoRaw)
+        let keyTableRaw = readKeyTableRaw(profileIndex: activeIndex, deviceInfo: infoRaw)
+
+        return GoPlaySnapshot(
+            device: summary,
+            isAwake: awake,
+            battery: battery,
+            firmwareVersion: fwString,
+            firmwareRawBytes: fwRaw,
+            deviceInfoRawBytes: infoRaw,
+            defaultKeyTableRawBytes: defaultKeyTableRaw,
+            keyTableRawBytes: keyTableRaw,
+            activeProfileIndex: activeIndex,
+            profile: profile
+        )
+    }
+
+    private func withConfigTransaction(_ body: () throws -> Void) throws {
+        guard let summary = currentDeviceSummary else { throw GoPlayError.deviceNotFound }
+        if summary.product.isDongle {
+            let awake = try ensureAwakeIfDongle()
+            guard awake else { throw GoPlayError.mouseAsleep }
+        }
+
+        _ = try sendAndReceive(cmd: .beginConfig, length: 0x00, addr: 0x0000)
+        try body()
+        Thread.sleep(forTimeInterval: configCommitDelaySeconds)
+        _ = try sendAndReceive(cmd: .endConfig, length: 0x00, addr: 0x0000)
+    }
+
+    private func sendChunkedWrite(cmd: GoPlayCommand, baseAddr: UInt16, bytes: [UInt8]) throws {
+        var offset = 0
+        while offset < bytes.count {
+            let chunkLen = min(GoPlayConstants.maxPayloadSize, bytes.count - offset)
+            let chunk = Array(bytes[offset..<(offset + chunkLen)])
+            let addr = baseAddr &+ UInt16(offset)
+            _ = try sendAndReceive(cmd: cmd, length: UInt8(chunkLen), addr: addr, payload: chunk)
+            offset += chunkLen
+        }
+    }
+
+    func writeProfile(_ profile: GoPlayProfile) throws {
+        let payload = try profile.toBytes()
+        try withConfigTransaction {
+            _ = try sendAndReceive(cmd: .writeProfile, length: 0x38, addr: 0x0000, payload: payload)
+            if profile.profileIndex > 0 {
+                let slotAddr = UInt16(profile.profileIndex) << 7
+                _ = try sendAndReceive(cmd: .writeProfile, length: 0x38, addr: slotAddr, payload: payload)
+            }
+        }
+    }
+
+    func writeKeyTable(_ keyBytes: [UInt8], profileIndex: UInt8) throws {
+        guard Int(profileIndex) < GoPlayConstants.profileCount else {
+            throw GoPlayError.invalidProfileData("Profile index \(profileIndex) out of range (0..4)")
+        }
+        guard keyBytes.count >= 15 && keyBytes.count % 3 == 0 else {
+            throw GoPlayError.invalidProfileData("按键表字节长度无效: \(keyBytes.count)")
+        }
+        let baseAddr = UInt16(profileIndex) << 8
+        try withConfigTransaction {
+            try sendChunkedWrite(cmd: .writeKeys, baseAddr: baseAddr, bytes: keyBytes)
+        }
+    }
+
+    func writeMacros(_ macros: [GoPlayMacro]) throws {
+        let blob = try GoPlayMacroBinary.encode(macros)
+        try withConfigTransaction {
+            try sendChunkedWrite(cmd: .writeMacros, baseAddr: 0x0000, bytes: blob)
+        }
+    }
+
+    func writeMacrosAndKeyTable(macros: [GoPlayMacro], keyBytes: [UInt8], profileIndex: UInt8) throws {
+        guard Int(profileIndex) < GoPlayConstants.profileCount else {
+            throw GoPlayError.invalidProfileData("Profile index \(profileIndex) out of range (0..4)")
+        }
+        guard keyBytes.count >= 15 && keyBytes.count % 3 == 0 else {
+            throw GoPlayError.invalidProfileData("按键表字节长度无效: \(keyBytes.count)")
+        }
+        let blob = try GoPlayMacroBinary.encode(macros)
+        let baseAddr = UInt16(profileIndex) << 8
+        try withConfigTransaction {
+            try sendChunkedWrite(cmd: .writeMacros, baseAddr: 0x0000, bytes: blob)
+            try sendChunkedWrite(cmd: .writeKeys, baseAddr: baseAddr, bytes: keyBytes)
+        }
+    }
+
+    func activateProfile(_ profile: GoPlayProfile, slot: UInt8) throws -> GoPlayProfile {
+        guard Int(slot) < GoPlayConstants.profileCount else {
+            throw GoPlayError.invalidProfileData("Profile index \(slot) out of range (0..4)")
+        }
+        var copy = profile
+        copy.profileIndex = slot
+        let bytes = try copy.toBytes()
+        let normalized = try GoPlayProfile(bytes: bytes)
+        try writeProfile(normalized)
+        return normalized
+    }
+
+    func switchProfile(to index: UInt8) throws -> GoPlayProfile {
+        guard Int(index) < GoPlayConstants.profileCount else {
+            throw GoPlayError.invalidProfileData("Profile index \(index) out of range (0..4)")
+        }
+        let awake = try ensureAwakeIfDongle()
+        guard awake else { throw GoPlayError.mouseAsleep }
+
+        var resolved: GoPlayProfile? = nil
+        if index > 0 {
+            resolved = try readProfileLenient(slot: index)
+        }
+        if resolved == nil {
+            let resp = try sendAndReceive(cmd: .readProfile, length: 0x38, addr: 0x0000)
+            let payload = Array(resp[8..<GoPlayConstants.frameSize])
+            resolved = GoPlayHIDClient.validateAndNormalizeProfilePayload(payload, slot: index)
+        }
+
+        guard let target = resolved else {
+            throw GoPlayError.invalidProfileData("无法读取有效的鼠标配置基准数据。")
+        }
+
+        return try activateProfile(target, slot: index)
+    }
+}
+
+public final class GoPlayHIDClient: GoPlayTransportClient {
     private var manager: IOHIDManager?
     private var device: IOHIDDevice?
     private var product: GoPlayProduct?
@@ -184,7 +541,7 @@ public final class GoPlayHIDClient {
             let pid = intProperty(dev, kIOHIDProductIDKey) ?? 0
             let maxIn = intProperty(dev, kIOHIDMaxInputReportSizeKey) ?? 0
             let maxOut = intProperty(dev, kIOHIDMaxOutputReportSizeKey) ?? 0
-            guard let prod = GoPlayProduct(rawValue: pid), maxOut >= GoPlayConstants.frameSize else {
+            guard let prod = GoPlayProduct.fromUSBPID(pid), maxOut >= GoPlayConstants.frameSize else {
                 continue
             }
             let summary = GoPlayDeviceSummary(
@@ -222,7 +579,7 @@ public final class GoPlayHIDClient {
             let maxIn = Self.intProperty(dev, kIOHIDMaxInputReportSizeKey) ?? 0
             let maxOut = Self.intProperty(dev, kIOHIDMaxOutputReportSizeKey) ?? 0
             let loc = Self.intProperty(dev, kIOHIDLocationIDKey) ?? 0
-            guard let prod = GoPlayProduct(rawValue: pid), maxOut >= GoPlayConstants.frameSize else {
+            guard let prod = GoPlayProduct.fromUSBPID(pid), maxOut >= GoPlayConstants.frameSize else {
                 continue
             }
             let summary = GoPlayDeviceSummary(
@@ -390,38 +747,6 @@ public final class GoPlayHIDClient {
         throw lastError
     }
 
-    public func ensureAwakeIfDongle() throws -> Bool {
-        guard let prod = product else { throw GoPlayError.deviceNotFound }
-        guard prod.isDongle else { return true }
-        let resp = try sendAndReceive(cmd: .dongleOnlinePing, length: 0x00, addr: 0x0000)
-        return resp.count > 8 && resp[8] == 0xFF
-    }
-
-    public func readBattery() throws -> GoPlayBatteryInfo {
-        let resp = try sendAndReceive(cmd: .battery, length: 0x06, addr: 0x0000)
-        return GoPlayBatteryInfo(respBytes: resp)
-    }
-
-    public func readFirmwareVersion() throws -> (version: String, raw: [UInt8]) {
-        let resp = try sendAndReceive(cmd: .firmwareVersion, length: 0x00, addr: 0x0000, useChecksum: false)
-        let raw = Array(resp[4..<min(18, resp.count)])
-        return (GoPlayFrame.asciiString(raw), raw)
-    }
-
-    public func readDeviceInfoRaw() throws -> [UInt8] {
-        let resp = try sendAndReceive(cmd: .deviceInfo, length: 0x1B, addr: 0x0000)
-        return Array(resp[8..<min(35, resp.count)])
-    }
-
-    public func readActiveProfileIndex() throws -> UInt8 {
-        let resp = try sendAndReceive(cmd: .readProfile, length: 0x38, addr: 0x0000)
-        let idx = resp[8]
-        guard Int(idx) < GoPlayConstants.profileCount else {
-            throw GoPlayError.invalidProfileData("Active profile index out of range: \(idx)")
-        }
-        return idx
-    }
-
     public static func validateAndNormalizeProfilePayload(_ rawPayload: [UInt8], slot: UInt8) -> GoPlayProfile? {
         guard rawPayload.count == GoPlayConstants.maxPayloadSize,
               Int(slot) < GoPlayConstants.profileCount else {
@@ -459,57 +784,11 @@ public final class GoPlayHIDClient {
         return try? GoPlayProfile(bytes: normalized)
     }
 
-    public func readProfile(index: UInt8) throws -> GoPlayProfile {
-        guard Int(index) < GoPlayConstants.profileCount else {
-            throw GoPlayError.invalidProfileData("Profile index \(index) out of range (0..4)")
-        }
-        let addr = UInt16(index) << 7
-        let resp = try sendAndReceive(cmd: .readProfile, length: 0x38, addr: addr)
-        var payload = Array(resp[8..<GoPlayConstants.frameSize])
-        payload[0] = index
-        return try GoPlayProfile(bytes: payload)
-    }
-
-    public func readProfileLenient(slot: UInt8) throws -> GoPlayProfile? {
-        guard Int(slot) < GoPlayConstants.profileCount else {
-            throw GoPlayError.invalidProfileData("Profile index \(slot) out of range (0..4)")
-        }
-        let addr = UInt16(slot) << 7
-        let resp = try sendAndReceive(cmd: .readProfile, length: 0x38, addr: addr)
-        let payload = Array(resp[8..<GoPlayConstants.frameSize])
-        return Self.validateAndNormalizeProfilePayload(payload, slot: slot)
-    }
-
     public static func resolvedKeyCount(from deviceInfo: [UInt8]) -> Int {
         if deviceInfo.count > 5 && (5...16).contains(Int(deviceInfo[5])) {
             return Int(deviceInfo[5])
         }
         return 5
-    }
-
-    /// Reads factory default key table via cmd 0x07 (chunked by <= 56 bytes, data starts at resp[8]).
-    public func readDefaultKeyTableRaw(deviceInfo: [UInt8]) -> [UInt8] {
-        let keyCount = Self.resolvedKeyCount(from: deviceInfo)
-        let totalBytes = keyCount * 3
-        var out: [UInt8] = []
-        out.reserveCapacity(totalBytes)
-
-        var offset = 0
-        while offset < totalBytes {
-            let chunkLen = min(GoPlayConstants.maxPayloadSize, totalBytes - offset)
-            guard let resp = try? sendAndReceive(
-                cmd: .readDefaultKeys,
-                length: UInt8(chunkLen),
-                addr: UInt16(offset)
-            ) else {
-                return []
-            }
-            let end = min(resp.count, 8 + chunkLen)
-            guard end > 8 else { return [] }
-            out.append(contentsOf: resp[8..<end])
-            offset += chunkLen
-        }
-        return out
     }
 
     /// Extracts key bytes from a cmd 0x08 response frame.
@@ -520,192 +799,156 @@ public final class GoPlayHIDClient {
         let end = min(resp.count, start + expectedLen)
         return Array(resp[start..<end])
     }
+}
 
-    public func readKeyTableRaw(profileIndex: UInt8, deviceInfo: [UInt8]) -> [UInt8] {
-        guard Int(profileIndex) < GoPlayConstants.profileCount else { return [] }
-        let keyCount = Self.resolvedKeyCount(from: deviceInfo)
-        let totalBytes = keyCount * 3
-        var out: [UInt8] = []
-        out.reserveCapacity(totalBytes)
+/// Unified multi-transport client supporting USB Wired, NearLink Dongle (IOKit HID),
+/// and Bluetooth LE (CoreBluetooth GATT) with automatic priority: Wired -> Dongle -> Bluetooth LE.
+public final class GoPlayClient: GoPlayTransportClient {
+    private let hidClient = GoPlayHIDClient()
+    private let bleClient = GoPlayBLEClient()
+    private var activeTransport: GoPlayTransportClient?
 
-        var offset = 0
-        while offset < totalBytes {
-            // Maximum 54 key bytes per frame so length = chunkLen + 2 <= 56.
-            let chunkLen = min(54, totalBytes - offset)
-            let addr = (UInt16(profileIndex) << 8) + UInt16(offset)
-            guard let resp = try? sendAndReceive(
-                cmd: .readKeys,
-                length: UInt8(chunkLen + 2),
-                addr: addr
-            ) else {
-                return []
+    public var onHardwareEvent: ((GoPlayHardwareEvent, [UInt8]) -> Void)? {
+        didSet {
+            hidClient.onHardwareEvent = onHardwareEvent
+            bleClient.onHardwareEvent = onHardwareEvent
+        }
+    }
+
+    public var onRawInputReport: (([UInt8]) -> Void)? {
+        didSet {
+            hidClient.onRawInputReport = onRawInputReport
+            bleClient.onRawInputReport = onRawInputReport
+        }
+    }
+
+    public var onDeviceRemoved: (() -> Void)? {
+        didSet {
+            hidClient.onDeviceRemoved = { [weak self] in
+                guard let self, self.activeTransport === self.hidClient else { return }
+                self.onDeviceRemoved?()
             }
-            let chunk = Self.extractCmd08KeyChunk(from: resp, expectedLen: chunkLen)
-            guard !chunk.isEmpty else { return [] }
-            out.append(contentsOf: chunk)
-            offset += chunkLen
-        }
-        return out
-    }
-
-    public func readLiveState() throws -> GoPlayLiveState {
-        guard let summary = deviceSummary else { throw GoPlayError.deviceNotFound }
-        let awake = try ensureAwakeIfDongle()
-        guard awake else { throw GoPlayError.mouseAsleep }
-
-        let resp0 = try sendAndReceive(cmd: .readProfile, length: 0x38, addr: 0x0000)
-        let activeIndex = resp0[8]
-        guard Int(activeIndex) < GoPlayConstants.profileCount else {
-            throw GoPlayError.invalidProfileData("Active profile index out of range: \(activeIndex)")
-        }
-
-        let profile: GoPlayProfile
-        if activeIndex == 0 {
-            var payload = Array(resp0[8..<GoPlayConstants.frameSize])
-            payload[0] = 0
-            profile = try GoPlayProfile(bytes: payload)
-        } else {
-            profile = try readProfile(index: activeIndex)
-        }
-
-        return GoPlayLiveState(
-            device: summary,
-            isAwake: true,
-            activeProfileIndex: activeIndex,
-            profile: profile
-        )
-    }
-
-    public func readSnapshot() throws -> GoPlaySnapshot {
-        guard let summary = deviceSummary else { throw GoPlayError.deviceNotFound }
-        let awake = try ensureAwakeIfDongle()
-        guard awake else { throw GoPlayError.mouseAsleep }
-
-        let battery = try readBattery()
-        let (fwString, fwRaw) = try readFirmwareVersion()
-        let activeIndex = try readActiveProfileIndex()
-        let profile = try readProfile(index: activeIndex)
-        let infoRaw = try readDeviceInfoRaw()
-        let defaultKeyTableRaw = readDefaultKeyTableRaw(deviceInfo: infoRaw)
-        let keyTableRaw = readKeyTableRaw(profileIndex: activeIndex, deviceInfo: infoRaw)
-
-        return GoPlaySnapshot(
-            device: summary,
-            isAwake: awake,
-            battery: battery,
-            firmwareVersion: fwString,
-            firmwareRawBytes: fwRaw,
-            deviceInfoRawBytes: infoRaw,
-            defaultKeyTableRawBytes: defaultKeyTableRaw,
-            keyTableRawBytes: keyTableRaw,
-            activeProfileIndex: activeIndex,
-            profile: profile
-        )
-    }
-
-    private func withConfigTransaction(_ body: () throws -> Void) throws {
-        guard let prod = product else { throw GoPlayError.deviceNotFound }
-        if prod.isDongle {
-            let awake = try ensureAwakeIfDongle()
-            guard awake else { throw GoPlayError.mouseAsleep }
-        }
-
-        _ = try sendAndReceive(cmd: .beginConfig, length: 0x00, addr: 0x0000)
-        try body()
-        Thread.sleep(forTimeInterval: 0.005)
-        _ = try sendAndReceive(cmd: .endConfig, length: 0x00, addr: 0x0000)
-    }
-
-    private func sendChunkedWrite(cmd: GoPlayCommand, baseAddr: UInt16, bytes: [UInt8]) throws {
-        var offset = 0
-        while offset < bytes.count {
-            let chunkLen = min(GoPlayConstants.maxPayloadSize, bytes.count - offset)
-            let chunk = Array(bytes[offset..<(offset + chunkLen)])
-            let addr = baseAddr &+ UInt16(offset)
-            _ = try sendAndReceive(cmd: cmd, length: UInt8(chunkLen), addr: addr, payload: chunk)
-            offset += chunkLen
-        }
-    }
-
-    public func writeProfile(_ profile: GoPlayProfile) throws {
-        let payload = try profile.toBytes()
-        try withConfigTransaction {
-            _ = try sendAndReceive(cmd: .writeProfile, length: 0x38, addr: 0x0000, payload: payload)
-            if profile.profileIndex > 0 {
-                let slotAddr = UInt16(profile.profileIndex) << 7
-                _ = try sendAndReceive(cmd: .writeProfile, length: 0x38, addr: slotAddr, payload: payload)
+            bleClient.onDeviceRemoved = { [weak self] in
+                guard let self, self.activeTransport === self.bleClient else { return }
+                self.onDeviceRemoved?()
             }
         }
     }
 
-    public func writeKeyTable(_ keyBytes: [UInt8], profileIndex: UInt8) throws {
-        guard Int(profileIndex) < GoPlayConstants.profileCount else {
-            throw GoPlayError.invalidProfileData("Profile index \(profileIndex) out of range (0..4)")
-        }
-        guard keyBytes.count >= 15 && keyBytes.count % 3 == 0 else {
-            throw GoPlayError.invalidProfileData("按键表字节长度无效: \(keyBytes.count)")
-        }
-        let baseAddr = UInt16(profileIndex) << 8
-        try withConfigTransaction {
-            try sendChunkedWrite(cmd: .writeKeys, baseAddr: baseAddr, bytes: keyBytes)
-        }
+    public init() {}
+
+    deinit {
+        disconnect()
     }
 
-    public func writeMacros(_ macros: [GoPlayMacro]) throws {
-        let blob = try GoPlayMacroBinary.encode(macros)
-        try withConfigTransaction {
-            try sendChunkedWrite(cmd: .writeMacros, baseAddr: 0x0000, bytes: blob)
-        }
+    public var isConnected: Bool {
+        activeTransport?.isConnected ?? false
     }
 
-    public func writeMacrosAndKeyTable(macros: [GoPlayMacro], keyBytes: [UInt8], profileIndex: UInt8) throws {
-        guard Int(profileIndex) < GoPlayConstants.profileCount else {
-            throw GoPlayError.invalidProfileData("Profile index \(profileIndex) out of range (0..4)")
-        }
-        guard keyBytes.count >= 15 && keyBytes.count % 3 == 0 else {
-            throw GoPlayError.invalidProfileData("按键表字节长度无效: \(keyBytes.count)")
-        }
-        let blob = try GoPlayMacroBinary.encode(macros)
-        let baseAddr = UInt16(profileIndex) << 8
-        try withConfigTransaction {
-            try sendChunkedWrite(cmd: .writeMacros, baseAddr: 0x0000, bytes: blob)
-            try sendChunkedWrite(cmd: .writeKeys, baseAddr: baseAddr, bytes: keyBytes)
-        }
+    public var currentDeviceSummary: GoPlayDeviceSummary? {
+        activeTransport?.currentDeviceSummary
     }
 
-    public func activateProfile(_ profile: GoPlayProfile, slot: UInt8) throws -> GoPlayProfile {
-        guard Int(slot) < GoPlayConstants.profileCount else {
-            throw GoPlayError.invalidProfileData("Profile index \(slot) out of range (0..4)")
-        }
-        var copy = profile
-        copy.profileIndex = slot
-        let bytes = try copy.toBytes()
-        let normalized = try GoPlayProfile(bytes: bytes)
-        try writeProfile(normalized)
-        return normalized
+    public var configCommitDelaySeconds: TimeInterval {
+        activeTransport?.configCommitDelaySeconds ?? 0.005
     }
 
-    public func switchProfile(to index: UInt8) throws -> GoPlayProfile {
-        guard Int(index) < GoPlayConstants.profileCount else {
-            throw GoPlayError.invalidProfileData("Profile index \(index) out of range (0..4)")
-        }
-        let awake = try ensureAwakeIfDongle()
-        guard awake else { throw GoPlayError.mouseAsleep }
+    public func enumerateConnectedBLEDevices() -> [GoPlayDeviceSummary] {
+        bleClient.enumerateConnectedDevices()
+    }
 
-        var resolved: GoPlayProfile? = nil
-        if index > 0 {
-            resolved = try readProfileLenient(slot: index)
-        }
-        if resolved == nil {
-            let resp = try sendAndReceive(cmd: .readProfile, length: 0x38, addr: 0x0000)
-            let payload = Array(resp[8..<GoPlayConstants.frameSize])
-            resolved = Self.validateAndNormalizeProfilePayload(payload, slot: index)
+    public func connect(
+        preferredLocationID: Int? = nil,
+        allowBluetoothFallback: Bool = true,
+        allowBluetoothActiveScan: Bool = false
+    ) throws -> GoPlayDeviceSummary {
+        disconnect()
+
+        var hidError: Error?
+        do {
+            let summary = try hidClient.connect(preferredLocationID: preferredLocationID)
+            // If a NearLink dongle is plugged in while the user switched the mouse to Bluetooth LE,
+            // fall back seamlessly to a paired BLE mouse when Bluetooth is not denied/restricted.
+            if summary.product.isDongle,
+               allowBluetoothFallback,
+               !GoPlayBluetoothAccessStatus.current().isDeniedOrRestricted {
+                let awake = (try? hidClient.ensureAwakeIfDongle()) ?? false
+                if !awake, let bleSummary = try? bleClient.connect(allowActiveScan: false) {
+                    hidClient.disconnect()
+                    activeTransport = bleClient
+                    return bleSummary
+                }
+            }
+            activeTransport = hidClient
+            return summary
+        } catch {
+            hidError = error
         }
 
-        guard let target = resolved else {
-            throw GoPlayError.invalidProfileData("无法读取有效的鼠标配置基准数据。")
+        if allowBluetoothFallback {
+            let hidNotPermitted = (hidError as? GoPlayError) == .notPermitted
+            let bleAuth = GoPlayBluetoothAccessStatus.current()
+            if !bleAuth.isDeniedOrRestricted {
+                do {
+                    let summary = try bleClient.connect(allowActiveScan: allowBluetoothActiveScan)
+                    activeTransport = bleClient
+                    return summary
+                } catch let bleErr as GoPlayError {
+                    if hidNotPermitted {
+                        throw GoPlayError.notPermitted
+                    }
+                    switch bleErr {
+                    case .bluetoothUnauthorized, .bleOperationFailed:
+                        throw bleErr
+                    default:
+                        throw hidError ?? bleErr
+                    }
+                } catch {
+                    if hidNotPermitted {
+                        throw GoPlayError.notPermitted
+                    }
+                    throw hidError ?? error
+                }
+            }
         }
 
-        return try activateProfile(target, slot: index)
+        throw hidError ?? GoPlayError.deviceNotFound
+    }
+
+    public func disconnect() {
+        hidClient.disconnect()
+        bleClient.disconnect()
+        activeTransport = nil
+    }
+
+    public func sendAndReceive(
+        cmd: GoPlayCommand,
+        length: UInt8,
+        addr: UInt16 = 0,
+        payload: [UInt8] = [],
+        useChecksum: Bool = true,
+        timeoutMs: Int = 1000,
+        retries: Int = 2
+    ) throws -> [UInt8] {
+        guard let activeTransport else {
+            throw GoPlayError.deviceNotFound
+        }
+        return try activeTransport.sendAndReceive(
+            cmd: cmd,
+            length: length,
+            addr: addr,
+            payload: payload,
+            useChecksum: useChecksum,
+            timeoutMs: timeoutMs,
+            retries: retries
+        )
+    }
+
+    public func fallbackFirmwareVersion() -> (version: String, raw: [UInt8])? {
+        activeTransport?.fallbackFirmwareVersion()
+    }
+
+    public func fallbackBatteryInfo() -> GoPlayBatteryInfo? {
+        activeTransport?.fallbackBatteryInfo()
     }
 }

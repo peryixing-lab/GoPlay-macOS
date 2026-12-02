@@ -16,6 +16,7 @@ let package = Package(
             name: "GoPlayCore",
             linkerSettings: [
                 .linkedFramework("IOKit"),
+                .linkedFramework("CoreBluetooth"),
                 .linkedFramework("Foundation"),
             ]
         ),

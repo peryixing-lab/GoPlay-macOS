@@ -34,28 +34,47 @@ public enum GoPlayConstants {
     }
 }
 
+public enum GoPlayConnectionMode: String, Equatable, Sendable {
+    case wired
+    case dongle
+    case bluetooth
+}
+
 public enum GoPlayProduct: Int, CaseIterable, Sendable {
     case wiredDA = 0x10DA
     case dongleDB = 0x10DB
     case wiredDC = 0x10DC
     case dongleDD = 0x10DD
+    /// Synthetic non-USB identifiers for Bluetooth LE connections (mirrors Windows 0x112D1 internal BLE mode).
+    case bluetoothCD28S = 0x110DA
+    case bluetoothCD28 = 0x110DC
+
+    public var connectionMode: GoPlayConnectionMode {
+        switch self {
+        case .wiredDA, .wiredDC:
+            return .wired
+        case .dongleDB, .dongleDD:
+            return .dongle
+        case .bluetoothCD28S, .bluetoothCD28:
+            return .bluetooth
+        }
+    }
 
     public var isDongle: Bool {
-        switch self {
-        case .dongleDB, .dongleDD:
-            return true
-        case .wiredDA, .wiredDC:
-            return false
-        }
+        connectionMode == .dongle
+    }
+
+    public var isBluetooth: Bool {
+        connectionMode == .bluetooth
     }
 
     /// From HUAWEI GoPlay.exe PID table (0x410da9..0x4113c1):
     /// 0x10DA/0x10DB -> CD28S (竞技版), 0x10DC/0x10DD -> CD28 (专业版).
     public var isCompetitiveEdition: Bool {
         switch self {
-        case .wiredDA, .dongleDB:
+        case .wiredDA, .dongleDB, .bluetoothCD28S:
             return true
-        case .wiredDC, .dongleDD:
+        case .wiredDC, .dongleDD, .bluetoothCD28:
             return false
         }
     }
@@ -64,16 +83,62 @@ public enum GoPlayProduct: Int, CaseIterable, Sendable {
         isCompetitiveEdition ? "华为星跃鼠标 GT（竞技版）" : "华为星跃鼠标 GT（专业版）"
     }
 
+    /// Control report ID byte inside the 64-byte GoPlay command frame.
+    /// Verified from HUAWEI GoPlay.exe 0x4f44a0..0x4f4568:
+    /// Wired (mode 1) = 0x04, NearLink Dongle (mode 2) = 0x05, Bluetooth LE (mode 3) = 0x04.
     public var controlReportID: UInt8 {
         isDongle ? 0x05 : 0x04
     }
 
     public var modeName: String {
-        isDongle ? "星闪接收器 (NearLink Dongle)" : "USB 有线"
+        switch connectionMode {
+        case .dongle:
+            return "星闪接收器 (NearLink Dongle)"
+        case .wired:
+            return "USB 有线"
+        case .bluetooth:
+            return "蓝牙连接 (Bluetooth LE)"
+        }
     }
 
     public var shortModeName: String {
-        isDongle ? "星闪" : "有线"
+        switch connectionMode {
+        case .dongle:
+            return "星闪"
+        case .wired:
+            return "有线"
+        case .bluetooth:
+            return "蓝牙"
+        }
+    }
+
+    /// Resolves CD28 (专业版) vs CD28S (竞技版) for Bluetooth LE peripherals.
+    /// Note: CD28 hardware can report firmware strings starting with "CD28S", so the
+    /// advertised BLE peripheral name ("HUAWEI Mouse CD28-xx" vs "CD28S") takes precedence.
+    public static func bluetoothProduct(bleName: String?, firmwareVersion: String? = nil) -> GoPlayProduct {
+        if let name = bleName?.uppercased() {
+            if name.contains("CD28S") {
+                return .bluetoothCD28S
+            }
+            if name.contains("CD28") {
+                return .bluetoothCD28
+            }
+        }
+        if let fw = firmwareVersion?.uppercased(), fw.contains("CD28S") {
+            return .bluetoothCD28S
+        }
+        return .bluetoothCD28
+    }
+
+    /// USB product cases only (for IOKit USB HID PID matching).
+    public static func fromUSBPID(_ pid: Int) -> GoPlayProduct? {
+        switch pid {
+        case 0x10DA: return .wiredDA
+        case 0x10DB: return .dongleDB
+        case 0x10DC: return .wiredDC
+        case 0x10DD: return .dongleDD
+        default: return nil
+        }
     }
 }
 
@@ -122,14 +187,28 @@ public enum GoPlayPollingRate: UInt8, CaseIterable, Identifiable, Sendable {
         self = match
     }
 
-    public static func supportedRates(isDongle: Bool, current: GoPlayPollingRate? = nil) -> [GoPlayPollingRate] {
-        var rates: [GoPlayPollingRate] = isDongle
-            ? [.hz125, .hz250, .hz500, .hz1000, .hz2000, .hz4000]
-            : [.hz125, .hz250, .hz500, .hz1000, .hz2000, .hz4000, .hz8000]
+    public static func supportedRates(
+        mode: GoPlayConnectionMode,
+        current: GoPlayPollingRate? = nil
+    ) -> [GoPlayPollingRate] {
+        var rates: [GoPlayPollingRate]
+        switch mode {
+        case .wired:
+            rates = [.hz125, .hz250, .hz500, .hz1000, .hz2000, .hz4000, .hz8000]
+        case .dongle:
+            rates = [.hz125, .hz250, .hz500, .hz1000, .hz2000, .hz4000]
+        case .bluetooth:
+            rates = [.hz125]
+        }
         if let current, !rates.contains(current) {
             rates.append(current)
+            rates.sort { $0.rawValue < $1.rawValue }
         }
         return rates
+    }
+
+    public static func supportedRates(isDongle: Bool, current: GoPlayPollingRate? = nil) -> [GoPlayPollingRate] {
+        supportedRates(mode: isDongle ? .dongle : .wired, current: current)
     }
 }
 
@@ -454,9 +533,35 @@ public struct GoPlayDeviceSummary: Equatable, Sendable, Identifiable {
     public let locationID: Int
     public let maxInputReportSize: Int
     public let maxOutputReportSize: Int
+    public let peripheralIdentifier: String?
+
+    public init(
+        productName: String,
+        vendorID: Int,
+        productID: Int,
+        product: GoPlayProduct,
+        transport: String,
+        locationID: Int,
+        maxInputReportSize: Int,
+        maxOutputReportSize: Int,
+        peripheralIdentifier: String? = nil
+    ) {
+        self.productName = productName
+        self.vendorID = vendorID
+        self.productID = productID
+        self.product = product
+        self.transport = transport
+        self.locationID = locationID
+        self.maxInputReportSize = maxInputReportSize
+        self.maxOutputReportSize = maxOutputReportSize
+        self.peripheralIdentifier = peripheralIdentifier
+    }
 
     public var id: String {
-        String(format: "%04X-%04X-%08X", vendorID, productID, locationID)
+        if let peripheralIdentifier, !peripheralIdentifier.isEmpty {
+            return "BLE-\(peripheralIdentifier)"
+        }
+        return String(format: "%04X-%04X-%08X", vendorID, productID, locationID)
     }
 }
 
@@ -543,6 +648,23 @@ public enum GoPlayHardwareEvent: Equatable, Sendable {
         if reportId == 0x03 {
             let val = bytes[1]
             let tag = bytes[2]
+            if tag == 0x04 {
+                if val == 0x01 || val == 0x02 {
+                    return .dpiButtonPressed
+                }
+                if val == 0x03 {
+                    return .profileButtonPressed
+                }
+            }
+            if tag == 0x05 {
+                let validProf = (0..<GoPlayConstants.profileCount).contains(Int(val)) ? Int(val) : nil
+                return validProf != nil
+                    ? .stateChanged(activeProfile: validProf, activeDpiStage: nil)
+                    : .profileButtonPressed
+            }
+            if tag == 0x07 && val <= 100 {
+                return .batteryLevel(Int(val))
+            }
             if tag == 0x0D {
                 return .powerState(val)
             }
@@ -698,5 +820,137 @@ public enum GoPlayFrame {
     public static func asciiString(_ bytes: [UInt8]) -> String {
         let trimmed = bytes.prefix(while: { $0 != 0 })
         return String(trimmed.map { ($0 >= 0x20 && $0 <= 0x7E) ? Character(UnicodeScalar($0)) : "." })
+    }
+}
+
+// MARK: - Bluetooth LE GATT Framing (Reverse-Engineered from evsBleCommunit.dll & HUAWEI GoPlay.exe)
+
+public enum GoPlayBLEConstants {
+    /// Vendor GATT Service & TX/RX Characteristics from evsBleCommunit.dll (.rdata 0x10024fb4..0x10024fe3).
+    public static let primaryServiceUUIDString = "7060C04A-1C61-968C-1840-535522CF426D"
+    public static let primaryTxCharacteristicUUIDString = "7060C14A-1C61-968C-1840-535522CF426D"
+    public static let primaryRxCharacteristicUUIDString = "7060C24A-1C61-968C-1840-535522CF426D"
+
+    /// Byte-reversed fallback UUIDs in case a firmware revision advertises reversed 128-bit order.
+    public static let alternateServiceUUIDString = "6D42CF22-5553-4018-968C-1C617060C04A"
+    public static let alternateTxCharacteristicUUIDString = "6D42CF22-5553-4018-968C-1C617060C14A"
+    public static let alternateRxCharacteristicUUIDString = "6D42CF22-5553-4018-968C-1C617060C24A"
+
+    /// Standard BLE GATT Services used for connected HID peripheral discovery & battery fallback.
+    public static let hidServiceUUIDString = "1812"
+    public static let batteryServiceUUIDString = "180F"
+    public static let batteryLevelCharacteristicUUIDString = "2A19"
+
+    /// Handshake written to TX immediately after enabling RX notifications (`TestDeviceIsConnected`).
+    public static let handshakeEnablePacket: [UInt8] = [0x01, 0x00]
+
+    /// Service multiplexer prefix bytes on the vendor GATT channel.
+    public static let mouseServiceID: UInt8 = 0x2E
+    public static let stdMbbServiceID: UInt8 = 0x2C
+    public static let stdMbbVersionQueryPacket: [UInt8] = [0x2C, 0x06, 0x01]
+
+    public static let vendorServiceUUIDStrings: [String] = [
+        primaryServiceUUIDString,
+        alternateServiceUUIDString,
+    ]
+
+    public static let txCharacteristicUUIDStrings: [String] = [
+        primaryTxCharacteristicUUIDString,
+        alternateTxCharacteristicUUIDString,
+    ]
+
+    public static let rxCharacteristicUUIDStrings: [String] = [
+        primaryRxCharacteristicUUIDString,
+        alternateRxCharacteristicUUIDString,
+    ]
+}
+
+public enum GoPlayBLEIncomingFrame: Equatable, Sendable {
+    case mouseCommandResponse([UInt8])
+    case hardwareEvent(GoPlayHardwareEvent, rawPayload: [UInt8])
+    case stdMbbVersion(String, rawBytes: [UInt8])
+    case unknown([UInt8])
+}
+
+public enum GoPlayBLEProtocol {
+    /// Prepends the 0x2E BleMouse service ID to a 64-byte GoPlay command packet (total 65 bytes).
+    public static func wrapMousePacket(_ packet64: [UInt8]) -> [UInt8] {
+        var wrapped: [UInt8] = []
+        wrapped.reserveCapacity(packet64.count + 1)
+        wrapped.append(GoPlayBLEConstants.mouseServiceID)
+        wrapped.append(contentsOf: packet64)
+        return wrapped
+    }
+
+    /// Matches an incoming 64-byte BLE response (with leading 0x2E stripped) against the pending TX packet.
+    /// Exact predicate from evsBleCommunit.dll (0x100140d0): bytes [0], [3], [5], [6] must match
+    /// (except cmd 0xF9 firmware version where bytes [4..17] carry the ASCII version string).
+    public static func matchesMouseResponse(_ response64: [UInt8], to txPacket64: [UInt8]) -> Bool {
+        guard response64.count == GoPlayConstants.frameSize,
+              txPacket64.count == GoPlayConstants.frameSize else {
+            return false
+        }
+        guard response64[0] == txPacket64[0] && response64[3] == txPacket64[3] else {
+            return false
+        }
+        if txPacket64[3] == GoPlayCommand.firmwareVersion.rawValue {
+            return true
+        }
+        return response64[5] == txPacket64[5]
+            && response64[6] == txPacket64[6]
+    }
+
+    /// Parses a BleStdMbb (`0x2C`) firmware version notification (`bytes[4...]` null-terminated ASCII).
+    public static func parseStdMbbVersionResponse(_ bytes: [UInt8]) -> String? {
+        guard bytes.count > 4, bytes[0] == GoPlayBLEConstants.stdMbbServiceID else {
+            return nil
+        }
+        let slice = Array(bytes[4...])
+        let str = GoPlayFrame.asciiString(slice).trimmingCharacters(in: .whitespacesAndNewlines)
+        return str.isEmpty ? nil : str
+    }
+
+    /// Classifies a raw notification from the BLE RX characteristic (`7060C24A-...`).
+    public static func classifyIncomingNotification(
+        _ raw: [UInt8],
+        pendingTxPacket64: [UInt8]?
+    ) -> GoPlayBLEIncomingFrame {
+        guard let serviceID = raw.first else {
+            return .unknown(raw)
+        }
+
+        if serviceID == GoPlayBLEConstants.mouseServiceID {
+            let payload = Array(raw.dropFirst())
+            if let tx = pendingTxPacket64, matchesMouseResponse(payload, to: tx) {
+                return .mouseCommandResponse(payload)
+            }
+            // In BLE mode, `[0x03, 0xFF/0x00, 0x08]` notifies charging state (HUAWEI GoPlay.exe 0x5085ec..0x5089c5).
+            if payload.count >= 3 && payload[0] == 0x03 && payload[2] == 0x08 {
+                let chargingState: UInt8 = (payload[1] == 0xFF) ? 1 : 0
+                return .hardwareEvent(.powerState(chargingState), rawPayload: payload)
+            }
+            if let event = GoPlayHardwareEvent.parse(inputReport: payload) {
+                return .hardwareEvent(event, rawPayload: payload)
+            }
+            return .unknown(raw)
+        }
+
+        if serviceID == GoPlayBLEConstants.stdMbbServiceID {
+            if let version = parseStdMbbVersionResponse(raw) {
+                return .stdMbbVersion(version, rawBytes: raw)
+            }
+            return .unknown(raw)
+        }
+
+        return .unknown(raw)
+    }
+
+    /// Checks whether a BLE peripheral advertised name matches a HUAWEI CD28 / CD28S mouse.
+    public static func isLikelyHuaweiMouseName(_ name: String?) -> Bool {
+        guard let upper = name?.uppercased(), !upper.isEmpty else { return false }
+        if upper.contains("CD28") {
+            return true
+        }
+        return upper.contains("HUAWEI") && (upper.contains("MOUSE") || upper.contains("GOPLAY"))
     }
 }

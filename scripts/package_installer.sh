@@ -14,9 +14,9 @@ echo "[1/5] Building HUAWEI GoPlay.app and goplay-cli..."
 
 codesign --verify --deep --strict "$APP_BUNDLE"
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 if [ -f "$APP_BUNDLE/Contents/Info.plist" ]; then
-    VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || echo "0.1.0")"
+    VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || echo "0.2.0")"
 fi
 
 DMG_OUT="$DIST_DIR/HUAWEI-GoPlay-macOS-${VERSION}.dmg"
@@ -46,19 +46,24 @@ HUAWEI GoPlay macOS 安装与使用说明
 2. 如需命令行工具，也可运行同目录安装包（.pkg），会自动将 app 安装至 /Applications，并把命令行工具 goplay-cli 安装到 /usr/local/bin/goplay-cli。
 
 二、首次运行（Gatekeeper 本地签名提示）
-由于本应用为本地构建（Ad-hoc 签名，未经过 Apple 公证），首次在“应用程序”中打开时若提示“无法验证开发者”：
+由于本应用为本地证书签名构建（未经过 Apple 公证），首次在“应用程序”中打开时若提示“无法验证开发者”：
 - 请在 Finder 中右键（或按住 Control 键点击）“HUAWEI GoPlay.app” -> 选择“打开”，在弹窗中确认“打开”；
 - 或打开“系统设置 -> 隐私与安全性”，在底部点击“仍要打开”。
 
-三、开启“输入监控”权限（连接华为星跃鼠标必需）
-华为星跃鼠标的接收器/有线接口包含键盘控制集合，macOS 需要授予输入监控权限后才能读写 DPI、回报率、静默高度和配置文件：
-1. 打开 App 后，如提示需要权限，点击“请求授权”或“打开系统设置”；
-2. 前往：系统设置 -> 隐私与安全性 -> 输入监控；
-3. 开启 “HUAWEI GoPlay” 开关（如使用 goplay-cli，也需勾选对应的终端应用），按提示重新打开应用即可识别鼠标。
+三、系统权限说明（支持星闪接收器 / USB 有线 / 蓝牙三模）
+1. 蓝牙连接（BLE GATT）：
+   - 先在 macOS“系统设置 -> 蓝牙”中配对并连接华为星跃鼠标；
+   - 首次通过蓝牙连接时允许 HUAWEI GoPlay 使用“蓝牙”权限即可，无需授予“输入监控”。
+2. 星闪接收器 / USB 有线连接：
+   - 接收器与有线接口包含键盘控制集合，macOS 需要授予“输入监控”权限后才能读写配置；
+   - 打开 App 后点击“前往系统设置”，在“系统设置 -> 隐私与安全性 -> 输入监控”中开启 “HUAWEI GoPlay” 开关（使用 goplay-cli 时需允许对应终端）。
+3. 覆盖更新不再丢失授权（重要）：
+   - v0.2.0 起已改用固定本地代码签名证书（稳定 Designated Requirement），同机后续重新编译并覆盖安装时，macOS“输入监控”授权将持久保留，无需反复重授。
+   - 若您是从 v0.1.0（旧版 Ad-hoc 签名）升级而来，仅需在“输入监控”列表中选中旧的 HUAWEI GoPlay 点击“-”移除后再点“+”重新添加一次，之后更新将永久生效。
 
 支持设备（VID 0x12D1）：
-- 华为星跃鼠标 GT（专业版）：CD28（PID 0x10DC 有线 / 0x10DD 星闪接收器）
-- 华为星跃鼠标 GT（竞技版）：CD28S（PID 0x10DA 有线 / 0x10DB 星闪接收器）
+- 华为星跃鼠标 GT（专业版）：CD28（USB 有线 0x10DC / 星闪接收器 0x10DD / 蓝牙 BLE）
+- 华为星跃鼠标 GT（竞技版）：CD28S（USB 有线 0x10DA / 星闪接收器 0x10DB / 蓝牙 BLE）
 EOF
 
 echo "[3/5] Creating compressed DMG ($DMG_OUT)..."
@@ -119,7 +124,7 @@ ul { font-size: 13px; padding-left: 18px; }
 <li>桌面客户端：<code>/Applications/HUAWEI GoPlay.app</code></li>
 <li>命令行工具：<code>/usr/local/bin/goplay-cli</code></li>
 </ul>
-<p>支持通过星闪接收器（NearLink Dongle）或 USB 有线连接实时查看电量、修改 DPI 档位、回报率、静默高度（LOD）及板载配置文件。</p>
+<p>支持通过星闪接收器（NearLink Dongle）、USB 有线或蓝牙（BLE GATT）实时查看电量、修改 DPI 档位、回报率、静默高度（LOD）、按键映射与板载配置文件。</p>
 </body>
 </html>
 EOF
@@ -141,7 +146,8 @@ ol { font-size: 13px; padding-left: 18px; }
 <p>已成功将 <b>HUAWEI GoPlay.app</b> 安装至 <b>/Applications</b>，并将 <b>goplay-cli</b> 安装至 <b>/usr/local/bin/goplay-cli</b>。</p>
 <ol>
 <li>若首次打开提示“无法验证开发者”，请在 Finder 中右键点击 App 并选择“打开”，或在“系统设置 -> 隐私与安全性”点击“仍要打开”。</li>
-<li>请前往<b>系统设置 -> 隐私与安全性 -> 输入监控</b>，允许 <b>HUAWEI GoPlay</b> 访问 USB HID 设备后即可连接鼠标。</li>
+<li><b>蓝牙模式</b>：先在 macOS 系统蓝牙中配对鼠标，启动应用后允许“蓝牙”权限即可直接使用（无需输入监控）。</li>
+<li><b>星闪接收器 / USB 有线模式</b>：请前往<b>系统设置 -> 隐私与安全性 -> 输入监控</b>允许 <b>HUAWEI GoPlay</b>。若是从旧版（Ad-hoc 签名）升级，请先选中旧条目点击“<b>-</b>”移除后再“<b>+</b>”重新添加一次；新版本已采用固定本地签名，后续覆盖更新不会再失效。</li>
 </ol>
 </body>
 </html>

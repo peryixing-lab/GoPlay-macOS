@@ -6,12 +6,12 @@ private func sharedWakeSourcePerform(_ info: UnsafeMutableRawPointer?) {
     // so the session thread loop can drain pendingWork at top level.
 }
 
-/// Manages a single persistent `GoPlayHIDClient` on a dedicated `CFRunLoop` thread
-/// so the app receives unsolicited hardware input reports (e.g., physical DPI switches)
-/// while executing synchronous HID commands without re-entrancy.
+/// Manages a single persistent `GoPlayClient` (supporting USB Wired, NearLink Dongle HID,
+/// and Bluetooth LE GATT) on a dedicated `CFRunLoop` thread so the app receives unsolicited
+/// hardware notifications (e.g., physical DPI switches) while executing synchronous commands without re-entrancy.
 public final class GoPlayHIDSession: @unchecked Sendable {
     private let stateLock = NSLock()
-    private let client = GoPlayHIDClient()
+    private let client = GoPlayClient()
 
     private var thread: Thread?
     private var runLoop: CFRunLoop?
@@ -136,7 +136,7 @@ public final class GoPlayHIDSession: @unchecked Sendable {
 
     public func perform<T>(
         autoConnect: Bool = true,
-        _ operation: @escaping (GoPlayHIDClient) throws -> T,
+        _ operation: @escaping (GoPlayClient) throws -> T,
         completion: @escaping (Result<T, Error>) -> Void
     ) {
         startIfNeeded()
@@ -153,9 +153,10 @@ public final class GoPlayHIDSession: @unchecked Sendable {
                 completion(.success(result))
             } catch let err as GoPlayError {
                 switch err {
-                case .notPermitted, .deviceNotFound, .setReportFailed, .timeout:
+                case .notPermitted, .bluetoothUnauthorized, .bluetoothPoweredOff,
+                     .bleOperationFailed, .deviceNotFound, .mouseAsleep, .setReportFailed, .timeout:
                     self.client.disconnect()
-                case .mouseAsleep, .invalidStatus, .invalidProfileData:
+                case .invalidStatus, .invalidProfileData:
                     break
                 }
                 completion(.failure(err))

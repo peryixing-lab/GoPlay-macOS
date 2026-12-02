@@ -24,13 +24,22 @@ func printSnapshot(_ snap: GoPlaySnapshot) {
     let profile = snap.profile
     let localMacros = GoPlayMacroStore().load()
     print("设备型号   : \(snap.modelDisplayName)")
-    print(String(
-        format: "USB 标识   : %@ (VID=0x%04X PID=0x%04X, ReportID=0x%02X)",
-        snap.device.productName,
-        snap.device.vendorID,
-        snap.device.productID,
-        snap.device.product.controlReportID
-    ))
+    if snap.device.product.isBluetooth {
+        print(String(
+            format: "蓝牙标识   : %@ (UUID=%@, ReportID=0x%02X)",
+            snap.device.productName,
+            snap.device.peripheralIdentifier ?? "N/A",
+            snap.device.product.controlReportID
+        ))
+    } else {
+        print(String(
+            format: "USB 标识   : %@ (VID=0x%04X PID=0x%04X, ReportID=0x%02X)",
+            snap.device.productName,
+            snap.device.vendorID,
+            snap.device.productID,
+            snap.device.product.controlReportID
+        ))
+    }
     print("连接模式   : \(snap.device.product.modeName)")
     print("在线状态   : \(snap.isAwake ? "已连接 / 唤醒" : "休眠 / 未连接")")
     print("固件版本   : \(snap.firmwareVersion)")
@@ -69,70 +78,76 @@ func printSnapshot(_ snap: GoPlaySnapshot) {
 func runSelfTest() -> Int32 {
     print("Running GoPlayCore offline self-tests...")
 
-    // 1. Frame checksum & layout tests (matches live TX frames observed earlier)
-    let pingFrame = GoPlayFrame.build(reportId: 0x05, cmd: GoPlayCommand.dongleOnlinePing.rawValue, length: 0x00, addr: 0x0000)
-    assert(pingFrame.count == 64, "Frame must be 64 bytes")
-    assert(Array(pingFrame[0..<8]) == [0x05, 0xAA, 0x00, 0xAA, 0x00, 0x00, 0x00, 0x00], "Ping frame header mismatch")
-
-    let batFrame = GoPlayFrame.build(reportId: 0x05, cmd: GoPlayCommand.battery.rawValue, length: 0x06, addr: 0x0000)
-    assert(Array(batFrame[0..<8]) == [0x05, 0x20, 0x00, 0x1A, 0x06, 0x00, 0x00, 0x00], "Battery frame header mismatch")
-
-    let fwFrame = GoPlayFrame.build(reportId: 0x05, cmd: GoPlayCommand.firmwareVersion.rawValue, length: 0x00, addr: 0x0000, useChecksum: false)
-    assert(Array(fwFrame[0..<8]) == [0x05, 0x00, 0x00, 0xF9, 0x00, 0x00, 0x00, 0x00], "Firmware frame header mismatch")
-
-    let readProf2 = GoPlayFrame.build(reportId: 0x05, cmd: GoPlayCommand.readProfile.rawValue, length: 0x38, addr: 0x0100)
-    assert(Array(readProf2[0..<8]) == [0x05, 0x3E, 0x00, 0x05, 0x38, 0x00, 0x01, 0x00], "ReadProfile frame header mismatch")
-
-    // 2. DPI encoding/decoding tests: (raw + 1) * 50
-    let dpiCases: [(dpi: Int, expectedRaw: UInt16)] = [
-        (100, 1),
-        (400, 7),
-        (800, 15),
-        (1600, 31),
-        (3200, 63),
-        (30000, 599),
-    ]
-    for (dpi, expectedRaw) in dpiCases {
-        let encoded = GoPlayDPIStage.encodeDPI(dpi)
-        assert(encoded == expectedRaw, "encodeDPI(\(dpi)) got \(encoded), expected \(expectedRaw)")
-        let decoded = GoPlayDPIStage.decodeDPI(encoded)
-        assert(decoded == dpi, "decodeDPI(\(encoded)) got \(decoded), expected \(dpi)")
+    func require(_ condition: Bool, _ message: String) throws {
+        if !condition {
+            throw GoPlayError.invalidProfileData(message)
+        }
     }
-    assert(GoPlayDPIStage.clampAndRoundDPI(1224) == 1200, "Rounding 1224 -> 1200 failed")
-    assert(GoPlayDPIStage.clampAndRoundDPI(1225) == 1250, "Rounding 1225 -> 1250 failed")
-    assert(GoPlayDPIStage.clampAndRoundDPI(50) == 100, "Clamping low DPI failed")
-    assert(GoPlayDPIStage.clampAndRoundDPI(50000) == 30000, "Clamping high DPI failed")
-
-    // 3. 56-byte Profile parsing & round-trip preservation using live CD28S 1.0.0.97 header bytes
-    var sample56 = [UInt8](repeating: 0, count: 56)
-    let liveHeader: [UInt8] = [0x02, 0x00, 0x03, 0x01, 0x00, 0x01, 0x00, 0xB4, 0xFF, 0x1E, 0x01, 0x03, 0x03, 0x01]
-    sample56.replaceSubrange(0..<14, with: liveHeader)
-    let stageSamples: [[UInt8]] = [
-        [1, 0, 0x07, 0x00, 0x07, 0x00, 0xFF, 0x00, 0x00], // 400 DPI
-        [1, 0, 0x0F, 0x00, 0x0F, 0x00, 0x00, 0xFF, 0x00], // 800 DPI
-        [1, 0, 0x1F, 0x00, 0x1F, 0x00, 0x00, 0x00, 0xFF], // 1600 DPI
-        [1, 1, 0x3F, 0x00, 0x1F, 0x00, 0xFF, 0x00, 0xFF], // 3200 / 1600 X/Y independent
-    ]
-    for (i, st) in stageSamples.enumerated() {
-        let off = 14 + i * 9
-        sample56.replaceSubrange(off..<(off + 9), with: st)
-    }
-    sample56.replaceSubrange(50..<56, with: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01])
 
     do {
+        // 1. Frame checksum & layout tests (matches live TX frames observed earlier)
+        let pingFrame = GoPlayFrame.build(reportId: 0x05, cmd: GoPlayCommand.dongleOnlinePing.rawValue, length: 0x00, addr: 0x0000)
+        try require(pingFrame.count == 64, "Frame must be 64 bytes")
+        try require(Array(pingFrame[0..<8]) == [0x05, 0xAA, 0x00, 0xAA, 0x00, 0x00, 0x00, 0x00], "Ping frame header mismatch")
+
+        let batFrame = GoPlayFrame.build(reportId: 0x05, cmd: GoPlayCommand.battery.rawValue, length: 0x06, addr: 0x0000)
+        try require(Array(batFrame[0..<8]) == [0x05, 0x20, 0x00, 0x1A, 0x06, 0x00, 0x00, 0x00], "Battery frame header mismatch")
+
+        let fwFrame = GoPlayFrame.build(reportId: 0x05, cmd: GoPlayCommand.firmwareVersion.rawValue, length: 0x00, addr: 0x0000, useChecksum: false)
+        try require(Array(fwFrame[0..<8]) == [0x05, 0x00, 0x00, 0xF9, 0x00, 0x00, 0x00, 0x00], "Firmware frame header mismatch")
+
+        let readProf2 = GoPlayFrame.build(reportId: 0x05, cmd: GoPlayCommand.readProfile.rawValue, length: 0x38, addr: 0x0100)
+        try require(Array(readProf2[0..<8]) == [0x05, 0x3E, 0x00, 0x05, 0x38, 0x00, 0x01, 0x00], "ReadProfile frame header mismatch")
+
+        // 2. DPI encoding/decoding tests: (raw + 1) * 50
+        let dpiCases: [(dpi: Int, expectedRaw: UInt16)] = [
+            (100, 1),
+            (400, 7),
+            (800, 15),
+            (1600, 31),
+            (3200, 63),
+            (30000, 599),
+        ]
+        for (dpi, expectedRaw) in dpiCases {
+            let encoded = GoPlayDPIStage.encodeDPI(dpi)
+            try require(encoded == expectedRaw, "encodeDPI(\(dpi)) got \(encoded), expected \(expectedRaw)")
+            let decoded = GoPlayDPIStage.decodeDPI(encoded)
+            try require(decoded == dpi, "decodeDPI(\(encoded)) got \(decoded), expected \(dpi)")
+        }
+        try require(GoPlayDPIStage.clampAndRoundDPI(1224) == 1200, "Rounding 1224 -> 1200 failed")
+        try require(GoPlayDPIStage.clampAndRoundDPI(1225) == 1250, "Rounding 1225 -> 1250 failed")
+        try require(GoPlayDPIStage.clampAndRoundDPI(50) == 100, "Clamping low DPI failed")
+        try require(GoPlayDPIStage.clampAndRoundDPI(50000) == 30000, "Clamping high DPI failed")
+
+        // 3. 56-byte Profile parsing & round-trip preservation using live CD28S 1.0.0.97 header bytes
+        var sample56 = [UInt8](repeating: 0, count: 56)
+        let liveHeader: [UInt8] = [0x02, 0x00, 0x03, 0x01, 0x00, 0x01, 0x00, 0xB4, 0xFF, 0x1E, 0x01, 0x03, 0x03, 0x01]
+        sample56.replaceSubrange(0..<14, with: liveHeader)
+        let stageSamples: [[UInt8]] = [
+            [1, 0, 0x07, 0x00, 0x07, 0x00, 0xFF, 0x00, 0x00], // 400 DPI
+            [1, 0, 0x0F, 0x00, 0x0F, 0x00, 0x00, 0xFF, 0x00], // 800 DPI
+            [1, 0, 0x1F, 0x00, 0x1F, 0x00, 0x00, 0x00, 0xFF], // 1600 DPI
+            [1, 1, 0x3F, 0x00, 0x1F, 0x00, 0xFF, 0x00, 0xFF], // 3200 / 1600 X/Y independent
+        ]
+        for (i, st) in stageSamples.enumerated() {
+            let off = 14 + i * 9
+            sample56.replaceSubrange(off..<(off + 9), with: st)
+        }
+        sample56.replaceSubrange(50..<56, with: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01])
+
         var profile = try GoPlayProfile(bytes: sample56)
-        assert(profile.profileIndex == 2, "Profile index mismatch")
-        assert(profile.ledRGB == GoPlayRGB(r: 0x00, g: 0xB4, b: 0xFF), "LED RGB mismatch")
-        assert(profile.pollingRate == .hz1000, "Polling rate mismatch")
-        assert(profile.activeDpiStage == 3, "Active DPI stage mismatch")
-        assert(profile.lod == .middle, "LOD mismatch")
-        assert(profile.dpiStages[0].dpiX == 400 && !profile.dpiStages[0].xyIndependent)
-        assert(profile.dpiStages[1].dpiX == 800)
-        assert(profile.dpiStages[2].dpiX == 1600)
-        assert(profile.dpiStages[3].dpiX == 3200 && profile.dpiStages[3].dpiY == 1600 && profile.dpiStages[3].xyIndependent)
+        try require(profile.profileIndex == 2, "Profile index mismatch")
+        try require(profile.ledRGB == GoPlayRGB(r: 0x00, g: 0xB4, b: 0xFF), "LED RGB mismatch")
+        try require(profile.pollingRate == .hz1000, "Polling rate mismatch")
+        try require(profile.activeDpiStage == 3, "Active DPI stage mismatch")
+        try require(profile.lod == .middle, "LOD mismatch")
+        try require(profile.dpiStages[0].dpiX == 400 && !profile.dpiStages[0].xyIndependent, "Stage 0 DPI mismatch")
+        try require(profile.dpiStages[1].dpiX == 800, "Stage 1 DPI mismatch")
+        try require(profile.dpiStages[2].dpiX == 1600, "Stage 2 DPI mismatch")
+        try require(profile.dpiStages[3].dpiX == 3200 && profile.dpiStages[3].dpiY == 1600 && profile.dpiStages[3].xyIndependent, "Stage 3 X/Y DPI mismatch")
 
         let roundTrip = try profile.toBytes()
-        assert(roundTrip == sample56, "Profile round-trip bytes did not match verbatim")
+        try require(roundTrip == sample56, "Profile round-trip bytes did not match verbatim")
 
         // Mutate DPI and polling rate, verify untouched bytes [1..5], [9..10], [50..55] remain preserved
         profile.pollingRate = .hz4000
@@ -140,26 +155,26 @@ func runSelfTest() -> Int32 {
         profile.dpiStages[2].dpiX = 2400
         profile.dpiStages[2].dpiY = 2400
         let modified = try profile.toBytes()
-        assert(Array(modified[1..<6]) == Array(sample56[1..<6]), "Bytes 1..5 were altered")
-        assert(Array(modified[9..<11]) == Array(sample56[9..<11]), "Bytes 9..10 were altered")
-        assert(Array(modified[50..<56]) == Array(sample56[50..<56]), "Bytes 50..55 were altered")
-        assert(modified[11] == GoPlayPollingRate.hz4000.rawValue)
-        assert(modified[13] == GoPlayLOD.high.rawValue)
+        try require(Array(modified[1..<6]) == Array(sample56[1..<6]), "Bytes 1..5 were altered")
+        try require(Array(modified[9..<11]) == Array(sample56[9..<11]), "Bytes 9..10 were altered")
+        try require(Array(modified[50..<56]) == Array(sample56[50..<56]), "Bytes 50..55 were altered")
+        try require(modified[11] == GoPlayPollingRate.hz4000.rawValue, "Modified polling rate byte mismatch")
+        try require(modified[13] == GoPlayLOD.high.rawValue, "Modified LOD byte mismatch")
 
         let reparsed = try GoPlayProfile(bytes: modified)
-        assert(reparsed.pollingRate == .hz4000)
-        assert(reparsed.lod == .high)
-        assert(reparsed.dpiStages[2].dpiX == 2400)
+        try require(reparsed.pollingRate == .hz4000, "Reparsed polling rate mismatch")
+        try require(reparsed.lod == .high, "Reparsed LOD mismatch")
+        try require(reparsed.dpiStages[2].dpiX == 2400, "Reparsed stage 2 DPI mismatch")
 
         // 4. Model detection & profile naming & non-linear DPI scale tests
-        assert(GoPlayProduct.dongleDD.modelDisplayName == "华为星跃鼠标 GT（专业版）", "PID 0x10DD model name mismatch")
-        assert(GoPlayProduct.dongleDB.modelDisplayName == "华为星跃鼠标 GT（竞技版）", "PID 0x10DB model name mismatch")
-        assert(GoPlayConstants.profileName(for: 2) == "游戏配置1", "Profile 2 name mismatch")
+        try require(GoPlayProduct.dongleDD.modelDisplayName == "华为星跃鼠标 GT（专业版）", "PID 0x10DD model name mismatch")
+        try require(GoPlayProduct.dongleDB.modelDisplayName == "华为星跃鼠标 GT（竞技版）", "PID 0x10DB model name mismatch")
+        try require(GoPlayConstants.profileName(for: 2) == "游戏配置1", "Profile 2 name mismatch")
 
         for dpi in [100, 800, 1300, 1800, 2200, 4000, 30000] {
             let pos = GoPlayDPIScale.sliderPosition(for: dpi)
             let rtDpi = GoPlayDPIScale.dpi(for: pos)
-            assert(rtDpi == dpi, "GoPlayDPIScale round-trip failed for \(dpi): got \(rtDpi)")
+            try require(rtDpi == dpi, "GoPlayDPIScale round-trip failed for \(dpi): got \(rtDpi)")
         }
 
         // 5. Sniper DPI write encoding test
@@ -167,14 +182,9 @@ func runSelfTest() -> Int32 {
         sniperProf.sniperKeyIndex = 4
         sniperProf.sniperDpi = 900
         let sniperOut = try sniperProf.toBytes()
-        assert(sniperOut[50] == 4 && sniperOut[51] == 0x11 && sniperOut[52] == 0x00, "Sniper DPI bytes mismatch")
+        try require(sniperOut[50] == 4 && sniperOut[51] == 0x11 && sniperOut[52] == 0x00, "Sniper DPI bytes mismatch")
 
         // 6. Lenient payload normalization & invalid flash guard
-        func require(_ condition: Bool, _ message: String) throws {
-            if !condition {
-                throw GoPlayError.invalidProfileData(message)
-            }
-        }
 
         // sample56 has byte[0] == 0x02; normalizing for slot 0 must succeed with profileIndex == 0
         let normalizedSlot0 = GoPlayHIDClient.validateAndNormalizeProfilePayload(sample56, slot: 0)
@@ -391,6 +401,120 @@ func runSelfTest() -> Int32 {
         try require(waitResult == .success, "GoPlayHIDSession enqueued task timed out")
         try require(workerThreadName == "com.local.huawei-goplay.hid-session", "Unexpected session thread name: \(workerThreadName)")
         session.stop()
+
+        // 13. Bluetooth LE GATT framing, UUIDs, model detection, polling rates & Synchro event tests
+        try require(GoPlayBLEConstants.primaryServiceUUIDString == "7060C04A-1C61-968C-1840-535522CF426D", "BLE Service UUID mismatch")
+        try require(GoPlayBLEConstants.primaryTxCharacteristicUUIDString == "7060C14A-1C61-968C-1840-535522CF426D", "BLE TX UUID mismatch")
+        try require(GoPlayBLEConstants.primaryRxCharacteristicUUIDString == "7060C24A-1C61-968C-1840-535522CF426D", "BLE RX UUID mismatch")
+        try require(GoPlayBLEConstants.handshakeEnablePacket == [0x01, 0x00], "BLE handshake packet mismatch")
+        try require(GoPlayBLEConstants.stdMbbVersionQueryPacket == [0x2C, 0x06, 0x01], "BLE StdMbb version query mismatch")
+
+        // CD28 Pro can report firmware "CD28S 1.0.0.97", so BLE advertised name must take priority over firmware string.
+        try require(
+            GoPlayProduct.bluetoothProduct(bleName: "HUAWEI Mouse CD28-80", firmwareVersion: "CD28S 1.0.0.97") == .bluetoothCD28,
+            "CD28 BLE name must resolve to .bluetoothCD28 even when firmware reports CD28S"
+        )
+        try require(
+            GoPlayProduct.bluetoothProduct(bleName: "HUAWEI Mouse CD28S-01", firmwareVersion: "CD28S 1.0.0.97") == .bluetoothCD28S,
+            "CD28S BLE name must resolve to .bluetoothCD28S"
+        )
+        try require(
+            GoPlayProduct.bluetoothProduct(bleName: "HUAWEI Mouse", firmwareVersion: "CD28S 1.0.0.97") == .bluetoothCD28S,
+            "Generic BLE name with CD28S firmware must resolve to .bluetoothCD28S"
+        )
+        try require(
+            GoPlayProduct.bluetoothCD28.controlReportID == 0x04 && GoPlayProduct.bluetoothCD28.isBluetooth && !GoPlayProduct.bluetoothCD28.isDongle,
+            "Bluetooth CD28 metadata mismatch"
+        )
+        try require(
+            GoPlayProduct.bluetoothCD28S.controlReportID == 0x04 && GoPlayProduct.bluetoothCD28S.isCompetitiveEdition,
+            "Bluetooth CD28S metadata mismatch"
+        )
+        try require(GoPlayProduct.fromUSBPID(0x10DD) == .dongleDD && GoPlayProduct.fromUSBPID(0x110DC) == nil, "fromUSBPID guard failed")
+
+        // Connection-mode polling rate rules
+        try require(GoPlayPollingRate.supportedRates(mode: .bluetooth) == [.hz125], "BLE default supported rates must be [125 Hz]")
+        try require(
+            GoPlayPollingRate.supportedRates(mode: .bluetooth, current: .hz1000) == [.hz125, .hz1000],
+            "BLE supported rates must preserve stored higher rate"
+        )
+        try require(GoPlayPollingRate.supportedRates(mode: .wired).contains(.hz8000), "Wired mode must support 8000 Hz")
+        try require(!GoPlayPollingRate.supportedRates(mode: .dongle).contains(.hz8000), "Dongle mode must not advertise 8000 Hz")
+
+        // BLE 0x2E mouse command wrapping & response matching
+        let bleTx = GoPlayFrame.build(reportId: 0x04, cmd: GoPlayCommand.readProfile.rawValue, length: 0x38, addr: 0x0100)
+        let bleWrapped = GoPlayBLEProtocol.wrapMousePacket(bleTx)
+        try require(bleWrapped.count == 65 && bleWrapped[0] == 0x2E && bleWrapped[1] == 0x04 && bleWrapped[4] == 0x05, "BLE 0x2E wrap mismatch")
+
+        var bleResp64 = bleTx
+        bleResp64[8] = 0x02
+        let bleRxMatching = [UInt8(0x2E)] + bleResp64
+        try require(
+            GoPlayBLEProtocol.classifyIncomingNotification(bleRxMatching, pendingTxPacket64: bleTx) == .mouseCommandResponse(bleResp64),
+            "BLE matching response classification failed"
+        )
+
+        var bleWrongAddr = bleResp64
+        bleWrongAddr[6] = 0x02
+        if case .mouseCommandResponse = GoPlayBLEProtocol.classifyIncomingNotification([0x2E] + bleWrongAddr, pendingTxPacket64: bleTx) {
+            try require(false, "BLE response with mismatched addr must not match pending TX")
+        }
+
+        // BLE cmd 0xF9 response carries ASCII firmware string at bytes[4..17] (overwriting addr bytes [5..6])
+        let bleFwTx = GoPlayFrame.build(reportId: 0x04, cmd: GoPlayCommand.firmwareVersion.rawValue, length: 0x00, addr: 0x0000, useChecksum: false)
+        var bleFwResp = [UInt8](repeating: 0, count: 64)
+        bleFwResp[0] = 0x04
+        bleFwResp[3] = 0xF9
+        let fwAscii = Array("CD28S 1.0.0.97".utf8)
+        bleFwResp.replaceSubrange(4..<(4 + fwAscii.count), with: fwAscii)
+        try require(
+            GoPlayBLEProtocol.classifyIncomingNotification([0x2E] + bleFwResp, pendingTxPacket64: bleFwTx) == .mouseCommandResponse(bleFwResp),
+            "BLE cmd 0xF9 firmware response failed to match pending TX"
+        )
+
+        // BLE unsolicited Synchro notifications (0x2E + 0x03 + val + tag)
+        try require(
+            GoPlayBLEProtocol.classifyIncomingNotification([0x2E, 0x03, 0x01, 0x04], pendingTxPacket64: nil)
+                == .hardwareEvent(.dpiButtonPressed, rawPayload: [0x03, 0x01, 0x04]),
+            "BLE async DPI event parse mismatch"
+        )
+        try require(
+            GoPlayBLEProtocol.classifyIncomingNotification([0x2E, 0x03, 0x02, 0x05], pendingTxPacket64: nil)
+                == .hardwareEvent(.stateChanged(activeProfile: 2, activeDpiStage: nil), rawPayload: [0x03, 0x02, 0x05]),
+            "BLE async profile event parse mismatch"
+        )
+        try require(
+            GoPlayBLEProtocol.classifyIncomingNotification([0x2E, 0x03, 0x55, 0x07], pendingTxPacket64: nil)
+                == .hardwareEvent(.batteryLevel(85), rawPayload: [0x03, 0x55, 0x07]),
+            "BLE async battery event parse mismatch"
+        )
+        try require(
+            GoPlayBLEProtocol.classifyIncomingNotification([0x2E, 0x03, 0xFF, 0x08], pendingTxPacket64: nil)
+                == .hardwareEvent(.powerState(1), rawPayload: [0x03, 0xFF, 0x08]),
+            "BLE async charging event parse mismatch"
+        )
+        try require(
+            GoPlayBLEProtocol.classifyIncomingNotification([0x2E, 0x03, 0x00, 0x08], pendingTxPacket64: nil)
+                == .hardwareEvent(.powerState(0), rawPayload: [0x03, 0x00, 0x08]),
+            "BLE async discharging event parse mismatch"
+        )
+        try require(
+            GoPlayBLEProtocol.classifyIncomingNotification([0x2E, 0x03, 0x01, 0x0D], pendingTxPacket64: nil)
+                == .hardwareEvent(.powerState(1), rawPayload: [0x03, 0x01, 0x0D]),
+            "BLE async powerState event parse mismatch"
+        )
+
+        // BLE StdMbb (0x2C) firmware version notification
+        let stdMbbPacket: [UInt8] = [0x2C, 0x06, 0x01, 0x00] + Array("CD28 1.0.0.97\0".utf8)
+        try require(
+            GoPlayBLEProtocol.classifyIncomingNotification(stdMbbPacket, pendingTxPacket64: nil)
+                == .stdMbbVersion("CD28 1.0.0.97", rawBytes: stdMbbPacket),
+            "BLE StdMbb version parse mismatch"
+        )
+        try require(GoPlayBLEProtocol.isLikelyHuaweiMouseName("HUAWEI Mouse CD28-80"), "CD28 BLE name match failed")
+        try require(GoPlayBLEProtocol.isLikelyHuaweiMouseName("HUAWEI Mouse CD28S"), "CD28S BLE name match failed")
+        try require(!GoPlayBLEProtocol.isLikelyHuaweiMouseName("Magic Mouse"), "Non-Huawei BLE name falsely matched")
+        try require(!GoPlayBLEProtocol.isLikelyHuaweiMouseName(nil), "Nil BLE name falsely matched")
     } catch {
         fputs("Self-test failed with unexpected error: \(error)\n", stderr)
         return 1
@@ -400,20 +524,33 @@ func runSelfTest() -> Int32 {
     return 0
 }
 
-func withConnectedClient<T>(_ body: (GoPlayHIDClient, GoPlayDeviceSummary) throws -> T) -> T? {
+func withConnectedClient<T>(_ body: (GoPlayClient, GoPlayDeviceSummary) throws -> T) -> T? {
     let access = GoPlayAccessStatus.current()
-    let client = GoPlayHIDClient()
+    let bleAccess = GoPlayBluetoothAccessStatus.current()
+    let client = GoPlayClient()
     do {
-        let summary = try client.connect()
+        let summary = try client.connect(allowBluetoothFallback: true, allowBluetoothActiveScan: true)
         defer { client.disconnect() }
         return try body(client, summary)
     } catch let err as GoPlayError {
         fputs("错误: \(err.localizedDescription)\n", stderr)
-        if case .notPermitted = err {
+        switch err {
+        case .notPermitted:
             fputs("""
             当前 TCC 输入监控状态: \(access.rawValue)
             请在 系统设置 -> 隐私与安全性 -> 输入监控 中允许当前终端应用后重试。
+
             """, stderr)
+        case .bluetoothUnauthorized:
+            fputs("""
+            当前蓝牙访问状态: \(bleAccess.rawValue)
+            请在 系统设置 -> 隐私与安全性 -> 蓝牙 中允许当前终端应用后重试。
+
+            """, stderr)
+        case .bluetoothPoweredOff:
+            fputs("请在系统设置中开启本机蓝牙后重试。\n", stderr)
+        default:
+            break
         }
         return nil
     } catch {
@@ -425,10 +562,11 @@ func withConnectedClient<T>(_ body: (GoPlayHIDClient, GoPlayDeviceSummary) throw
 private var watchShouldStop: sig_atomic_t = 0
 
 func runWatchCommand() -> Int32 {
-    let client = GoPlayHIDClient()
+    let client = GoPlayClient()
     let access = GoPlayAccessStatus.current()
+    let bleAccess = GoPlayBluetoothAccessStatus.current()
     do {
-        let summary = try client.connect()
+        let summary = try client.connect(allowBluetoothFallback: true, allowBluetoothActiveScan: true)
         defer { client.disconnect() }
 
         let initial = try client.readSnapshot()
@@ -493,11 +631,23 @@ func runWatchCommand() -> Int32 {
         return 0
     } catch let err as GoPlayError {
         fputs("错误: \(err.localizedDescription)\n", stderr)
-        if case .notPermitted = err {
+        switch err {
+        case .notPermitted:
             fputs("""
             当前 TCC 输入监控状态: \(access.rawValue)
             请在 系统设置 -> 隐私与安全性 -> 输入监控 中允许当前终端应用后重试。
+
             """, stderr)
+        case .bluetoothUnauthorized:
+            fputs("""
+            当前蓝牙访问状态: \(bleAccess.rawValue)
+            请在 系统设置 -> 隐私与安全性 -> 蓝牙 中允许当前终端应用后重试。
+
+            """, stderr)
+        case .bluetoothPoweredOff:
+            fputs("请在系统设置中开启本机蓝牙后重试。\n", stderr)
+        default:
+            break
         }
         return 2
     } catch {
@@ -521,17 +671,33 @@ func main() -> Int32 {
     case "probe", "status":
         print("=== HUAWEI GoPlay macOS CLI ===")
         print("输入监控权限 (TCC ListenEvent): \(GoPlayAccessStatus.current().rawValue)")
-        let devices = GoPlayHIDClient.enumerateDevices()
-        if devices.isEmpty {
-            fputs("未发现兼容的华为鼠标设备 (VID=0x12D1, PID=0x10DA..0x10DD)。\n", stderr)
-            return 1
+        print("蓝牙访问权限 (CoreBluetooth)  : \(GoPlayBluetoothAccessStatus.current().rawValue)")
+        let usbDevices = GoPlayHIDClient.enumerateDevices()
+        if !usbDevices.isEmpty {
+            print("发现 \(usbDevices.count) 个 USB/星闪控制接口:")
+            for d in usbDevices {
+                print(String(format: "  - %@ | VID=0x%04X PID=0x%04X | %@ | In=%d Out=%d",
+                             d.productName, d.vendorID, d.productID, d.product.modeName, d.maxInputReportSize, d.maxOutputReportSize))
+            }
         }
-        print("发现 \(devices.count) 个控制接口:")
-        for d in devices {
-            print(String(format: "  - %@ | VID=0x%04X PID=0x%04X | %@ | In=%d Out=%d",
-                         d.productName, d.vendorID, d.productID, d.product.modeName, d.maxInputReportSize, d.maxOutputReportSize))
+        let bleDevices: [GoPlayDeviceSummary]
+        if usbDevices.isEmpty || GoPlayBluetoothAccessStatus.current().isAllowed {
+            let bleProbeClient = GoPlayClient()
+            bleDevices = bleProbeClient.enumerateConnectedBLEDevices()
+        } else {
+            bleDevices = []
+        }
+        if !bleDevices.isEmpty {
+            print("发现 \(bleDevices.count) 个已配对的蓝牙鼠标:")
+            for d in bleDevices {
+                print("  - \(d.productName) | UUID=\(d.peripheralIdentifier ?? "N/A") | \(d.product.modeName)")
+            }
+        }
+        if usbDevices.isEmpty && bleDevices.isEmpty {
+            print("未发现已连接的 USB/星闪接口或已配对的蓝牙鼠标，正在尝试蓝牙扫描...")
         }
         print("")
+        fflush(stdout)
         let ok = withConnectedClient { client, _ in
             let snap = try client.readSnapshot()
             printSnapshot(snap)
@@ -596,7 +762,7 @@ func main() -> Int32 {
             return 1
         }
         let ok = withConnectedClient { client, summary in
-            let supported = GoPlayPollingRate.supportedRates(isDongle: summary.product.isDongle)
+            let supported = GoPlayPollingRate.supportedRates(mode: summary.product.connectionMode)
             guard supported.contains(rate) else {
                 throw GoPlayError.invalidProfileData("\(summary.product.modeName) 不支持 \(rate.label) 回报率。")
             }

@@ -113,7 +113,7 @@ struct DashboardView: View {
             .popover(isPresented: $viewModel.showSettingsPopover, arrowEdge: .bottom) {
                 settingsPopoverContent
             }
-            .help("设备信息、外观配色与 HID 诊断")
+            .help("设备信息、外观配色与设备诊断")
         }
         .padding(.horizontal, 20)
         .frame(height: 54)
@@ -505,15 +505,19 @@ struct DashboardView: View {
     }
 
     private func pollingRateCardTab(draft: GoPlayProfile) -> some View {
-        let isDongle = viewModel.snapshot?.device.product.isDongle ?? true
-        let rates = GoPlayPollingRate.supportedRates(isDongle: isDongle, current: draft.pollingRate)
+        let mode = viewModel.snapshot?.device.product.connectionMode ?? .dongle
+        let rates = GoPlayPollingRate.supportedRates(mode: mode, current: draft.pollingRate)
         return VStack(alignment: .leading, spacing: 10) {
             Text("回报率（每秒）")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(GoPlayTheme.textPrimary)
 
-            if isDongle {
+            if mode == .dongle {
                 Text("接收器模式下回报率超1000时，建议使用随附适配器")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(GoPlayTheme.textSecondary)
+            } else if mode == .bluetooth {
+                Text("蓝牙连接模式下硬件以 BLE 标准回报率（约 125 Hz）运行；高回报率需切换至星闪接收器或 USB 有线模式。")
                     .font(.system(size: 11.5))
                     .foregroundStyle(GoPlayTheme.textSecondary)
             }
@@ -634,18 +638,23 @@ struct DashboardView: View {
 
     private var cardEmptyState: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(viewModel.errorMessage ?? "当前未连接鼠标，或需要授予“输入监控”权限。")
+            Text(viewModel.errorMessage ?? "当前未连接鼠标，请通过 USB 有线、星闪接收器或系统蓝牙配对连接华为星跃鼠标。")
                 .font(.system(size: 13))
                 .foregroundStyle(GoPlayTheme.textSecondary)
             HStack(spacing: 8) {
-                if !viewModel.accessStatus.isGranted {
-                    Button("权限引导...") {
+                if viewModel.needsInputMonitoringAttention {
+                    Button(viewModel.hasStaleInputMonitoringEntry ? "更新授权..." : "权限引导...") {
                         viewModel.reopenPermissionOnboarding()
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(GoPlayTheme.huaweiBlue)
                     Button("系统设置") {
                         viewModel.openInputMonitoringSettings()
+                    }
+                }
+                if viewModel.bluetoothAccessStatus.isDeniedOrRestricted {
+                    Button("蓝牙设置") {
+                        viewModel.openBluetoothSettings()
                     }
                 }
                 Button("刷新") {
@@ -845,8 +854,8 @@ struct DashboardView: View {
                 .frame(maxWidth: 440)
 
             case .pollingRate:
-                let isDongle = viewModel.snapshot?.device.product.isDongle ?? true
-                let rates = GoPlayPollingRate.supportedRates(isDongle: isDongle, current: draft.pollingRate)
+                let mode = viewModel.snapshot?.device.product.connectionMode ?? .dongle
+                let rates = GoPlayPollingRate.supportedRates(mode: mode, current: draft.pollingRate)
 
                 Text("回报率")
                     .font(.system(size: 16, weight: .bold))
@@ -854,7 +863,7 @@ struct DashboardView: View {
 
                 VStack(spacing: 20) {
                     HStack {
-                        Text("当前设置")
+                        Text(mode == .bluetooth ? "板载配置档位" : "当前设置")
                             .font(.system(size: 15))
                             .foregroundStyle(GoPlayTheme.textSecondary)
                         Spacer()
@@ -864,15 +873,29 @@ struct DashboardView: View {
                             .monospacedDigit()
                     }
 
-                    HuaweiSteppedRateSlider(
-                        selectedRate: Binding(
-                            get: { draft.pollingRate },
-                            set: { newRate in
-                                viewModel.mutateDraft(immediate: false) { $0.pollingRate = newRate }
-                            }
-                        ),
-                        supportedRates: rates
-                    )
+                    if rates.count > 1 {
+                        HuaweiSteppedRateSlider(
+                            selectedRate: Binding(
+                                get: { draft.pollingRate },
+                                set: { newRate in
+                                    viewModel.mutateDraft(immediate: false) { $0.pollingRate = newRate }
+                                }
+                            ),
+                            supportedRates: rates
+                        )
+                    } else {
+                        HStack(spacing: 10) {
+                            Image(systemName: "dot.radiowaves.left.and.right")
+                                .foregroundStyle(GoPlayTheme.huaweiBlue)
+                            Text("蓝牙模式使用 BLE 标准回报率（约 125 Hz）。如需 250～8000 Hz 高回报率，请切换至星闪接收器或 USB 有线连接。")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(GoPlayTheme.textSecondary)
+                                .lineSpacing(3)
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 12).fill(GoPlayTheme.softGrayPill))
+                    }
                 }
                 .frame(maxWidth: 440)
 
@@ -1026,7 +1049,20 @@ struct DashboardView: View {
     private var bottomRightStatusIcons: some View {
         HStack(spacing: 8) {
             if let snap = viewModel.snapshot {
-                if snap.device.product.isDongle, let dongleImg = ResourceLoader.swiftUIImage(named: "dongle_ico") {
+                if snap.device.product.isBluetooth {
+                    if let bleImg = ResourceLoader.swiftUIImage(named: "bluetooth_ico") {
+                        bleImg
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 18, height: 18)
+                            .help(snap.device.product.modeName)
+                    } else {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .font(.system(size: 14))
+                            .foregroundStyle(GoPlayTheme.huaweiBlue)
+                            .help(snap.device.product.modeName)
+                    }
+                } else if snap.device.product.isDongle, let dongleImg = ResourceLoader.swiftUIImage(named: "dongle_ico") {
                     dongleImg
                         .resizable()
                         .scaledToFit()
@@ -1040,7 +1076,7 @@ struct DashboardView: View {
                 }
 
                 HStack(spacing: 4) {
-                    Image(systemName: snap.battery.isCharging ? "battery.100.bolt" : "battery.100")
+                    Image(systemName: batteryIconName(for: snap.battery))
                         .font(.system(size: 16))
                         .foregroundStyle(snap.battery.isCharging ? GoPlayTheme.onlineGreen : GoPlayTheme.textPrimary)
                     Text("\(snap.battery.percentage)%")
@@ -1089,27 +1125,45 @@ struct DashboardView: View {
                     .foregroundStyle(GoPlayTheme.textSecondary)
             }
 
-            HStack(spacing: 8) {
-                Text("输入监控权限：\(viewModel.accessStatus.rawValue)")
-                    .font(.system(size: 12))
-                    .foregroundStyle(viewModel.accessStatus.isGranted ? .green : .orange)
-                Spacer()
-                if !viewModel.accessStatus.isGranted {
-                    Button("权限引导") {
-                        viewModel.reopenPermissionOnboarding()
-                    }
-                    .controlSize(.small)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    let inputStatusText = viewModel.hasStaleInputMonitoringEntry
+                        ? "旧签名需更新"
+                        : (viewModel.accessStatus.isGranted ? "已授权" : viewModel.accessStatus.rawValue)
+                    Text("输入监控权限：\(inputStatusText)")
+                        .font(.system(size: 12))
+                        .foregroundStyle((viewModel.accessStatus.isGranted && !viewModel.hasStaleInputMonitoringEntry) ? .green : .orange)
+                    Spacer()
+                    if !viewModel.accessStatus.isGranted || viewModel.hasStaleInputMonitoringEntry {
+                        Button(viewModel.hasStaleInputMonitoringEntry ? "更新指引" : "权限引导") {
+                            viewModel.reopenPermissionOnboarding()
+                        }
+                        .controlSize(.small)
 
-                    Button("系统设置") {
-                        viewModel.openInputMonitoringSettings()
+                        Button("系统设置") {
+                            viewModel.openInputMonitoringSettings()
+                        }
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
+                }
+
+                HStack(spacing: 8) {
+                    Text("蓝牙访问权限：\(bluetoothPermissionLabel)")
+                        .font(.system(size: 12))
+                        .foregroundStyle(viewModel.bluetoothAccessStatus.isAllowed ? .green : (viewModel.bluetoothAccessStatus.isDeniedOrRestricted ? .orange : GoPlayTheme.textSecondary))
+                    Spacer()
+                    if viewModel.bluetoothAccessStatus.isDeniedOrRestricted {
+                        Button("蓝牙设置") {
+                            viewModel.openBluetoothSettings()
+                        }
+                        .controlSize(.small)
+                    }
                 }
             }
 
             Divider()
 
-            DisclosureGroup("原始 HID 报文诊断", isExpanded: $viewModel.showDiagnostics) {
+            DisclosureGroup("原始设备报文诊断", isExpanded: $viewModel.showDiagnostics) {
                 VStack(alignment: .leading, spacing: 8) {
                     ScrollView {
                         Text(viewModel.diagnosticsSummary())
@@ -1195,6 +1249,26 @@ struct DashboardView: View {
         case .low: return 14
         case .middle: return 28
         case .high: return 44
+        }
+    }
+
+    private var bluetoothPermissionLabel: String {
+        switch viewModel.bluetoothAccessStatus {
+        case .allowed: return "已授权"
+        case .denied: return "已拒绝"
+        case .restricted: return "受限制"
+        case .notDetermined: return "未请求"
+        }
+    }
+
+    private func batteryIconName(for battery: GoPlayBatteryInfo) -> String {
+        if battery.isCharging { return "battery.100.bolt" }
+        switch battery.percentage {
+        case 80...100: return "battery.100"
+        case 55..<80: return "battery.75"
+        case 30..<55: return "battery.50"
+        case 15..<30: return "battery.25"
+        default: return "battery.0"
         }
     }
 
