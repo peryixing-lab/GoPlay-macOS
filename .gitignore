@@ -1,0 +1,47 @@
+# macOS system metadata
+.DS_Store
+**/.DS_Store
+._*
+.AppleDouble
+.LSOverride
+
+# SwiftPM / Xcode / Build outputs
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+xcuserdata/
+*.xcresult/
+
+# Packaged binaries & installers (published via GitHub Releases)
+dist/
+*.dmg
+*.pkg
+*.app/
+
+# Local development / asset-extraction & reverse-engineering files
+scripts/extract_assets.py
+scripts/generate_icon.swift
+scripts/assets/
+*.exe
+*.dll
+*.sys
+*.7z
+*.asm
+*.bin
+*.log
+*.tmp
+
+# Python / Editor / Agent configs
+__pycache__/
+*.py[cod]
+.venv/
+.vscode/
+.idea/
+.cursor/
+.claude/
+.agents/
+*.swp
+*.swo
+*~
