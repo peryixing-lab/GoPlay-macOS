@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./docs/banner.png" alt="GoPlay-macOS" width="100%" />
+</p>
+
 # GoPlay macOS
 
 > 买了一只顺手的华为星跃鼠标 GT，回到 Mac 上却发现只有 Windows 版驱动——想看一眼剩余电量、调个 DPI 档位、或者把侧键改成 Mac 快捷键，难道还得找台 Windows 电脑来改板载配置？
