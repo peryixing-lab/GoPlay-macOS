@@ -2,7 +2,30 @@
   <img src="./docs/banner.png" alt="GoPlay-macOS" width="100%" />
 </p>
 
-# GoPlay macOS
+<h1 align="center">GoPlay-macOS</h1>
+
+<p align="center">
+  <strong>专为 macOS 打造的零依赖原生华为星跃鼠标（CD28 / CD28S）控制端、菜单栏工具与 CLI</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/peryixing-lab/GoPlay-macOS/releases/latest"><img src="https://img.shields.io/github/v/release/peryixing-lab/GoPlay-macOS?style=flat-square&label=Release&color=6D28D9" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/macOS-13%2B%20Universal-111111?style=flat-square" alt="macOS 13+ Universal" />
+  <img src="https://img.shields.io/badge/SwiftUI-IOKit%20HID%20%C2%B7%20CoreBluetooth-7C3AED?style=flat-square" alt="SwiftUI IOKit HID CoreBluetooth" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square" alt="MIT License" /></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/peryixing-lab/GoPlay-macOS/releases/latest"><strong>下载 macOS 版</strong></a> ·
+  <a href="#这个工具能帮你搞定什么">核心功能</a> ·
+  <a href="#支持设备与环境要求">支持设备</a> ·
+  <a href="#安装与使用">安装与使用</a> ·
+  <a href="#从源码编译与打包">源码构建</a> ·
+  <a href="#项目结构">项目结构</a> ·
+  <a href="#开源协议与免责声明">开源协议</a>
+</p>
+
+---
 
 > 买了一只顺手的华为星跃鼠标 GT，回到 Mac 上却发现只有 Windows 版驱动——想看一眼剩余电量、调个 DPI 档位、或者把侧键改成 Mac 快捷键，难道还得找台 Windows 电脑来改板载配置？
 
@@ -53,7 +76,7 @@
 
 ---
 
-## 安装与配置
+## 安装与使用
 
 ### 1. 直接下载安装包（推荐）
 
@@ -75,7 +98,9 @@
    - 应用的 Designated Requirement 固定为 `identifier "com.local.huawei-goplay-mac" and certificate root = H"<固定指纹>"`，而非随构建变化的 `cdhash`，因此后续每次重新编译并覆盖安装 `/Applications/HUAWEI GoPlay.app` 后，macOS「输入监控」授权将持续有效。
    - **从 v0.1.0 升级说明**：若此前安装过 v0.1.0（旧版 Ad-hoc 签名），仅需在「输入监控」列表中选中旧的 `HUAWEI GoPlay` 点击 **`-`** 移除后再点 **`+`** 重新添加一次，此后更新即可永久保活。
 
-### 3. 从源码编译与打包
+---
+
+## 从源码编译与打包
 
 ```bash
 git clone https://github.com/peryixing-lab/GoPlay-macOS.git
@@ -123,7 +148,7 @@ goplay-cli self-test              # 运行无硬件依赖的离线协议/宏编�
 
 ---
 
-## 仓库地图
+## 项目结构
 
 | 路径 | 作用 |
 | :--- | :--- |
