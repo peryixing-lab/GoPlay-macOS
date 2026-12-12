@@ -9,6 +9,10 @@
 </p>
 
 <p align="center">
+  <strong>简体中文</strong> · <a href="./README.en.md">English</a>
+</p>
+
+<p align="center">
   <a href="https://github.com/peryixing-lab/GoPlay-macOS/releases/latest"><img src="https://img.shields.io/github/v/release/peryixing-lab/GoPlay-macOS?style=flat-square&label=Release&color=6D28D9" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/macOS-13%2B%20Universal-111111?style=flat-square" alt="macOS 13+ Universal" />
   <img src="https://img.shields.io/badge/SwiftUI-IOKit%20HID%20%C2%B7%20CoreBluetooth-7C3AED?style=flat-square" alt="SwiftUI IOKit HID CoreBluetooth" />
